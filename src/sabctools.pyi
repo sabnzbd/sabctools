@@ -41,6 +41,39 @@ def write_stats(reset: bool = False) -> WriteStats:
     writes into intervals with none lost or counted twice.
     """
 
+class WriteBehindStats(TypedDict):
+    enabled: bool
+    threads: int
+    buffers: int
+    allocated: int
+    """Buffers that currently exist, free or in use"""
+    free: int
+    queued: int
+    waits: int
+    """Times a decoder found the pool empty and waited for a buffer"""
+    wait_nanos: int
+
+def set_write_behind(threads: int, memory: int = 0) -> None:
+    """Hand streamed article data to background writer threads instead of writing inline.
+
+    Up to memory bytes of staging buffers, at least one, are shared by every Decoder,
+    allocated on first use. A decoder that finds all of them in use waits for a write to
+    finish. threads=0 turns it off for buffers taken from then on. Once started, the
+    thread count cannot change. The number of buffers can: buffers beyond a smaller
+    size are freed once idle.
+
+    A failed write-behind write cannot be reported on the response it came from, which
+    has already completed. It is recorded on the FileWriter: later responses to that
+    file report sink_failed, and FileWriter.flush() raises it.
+    """
+
+def write_behind_stats(reset: bool = False) -> WriteBehindStats: ...
+def write_behind_trim() -> None:
+    """Free every idle buffer, and each buffer still being written as it finishes.
+
+    Does not wait for writes. Buffers are allocated again as decoders next need them.
+    """
+
 def bytearray_malloc(size: int) -> bytearray: ...
 def rarfile_rar3_s2k(pwd, salt) -> tuple[bytes, bytes]: ...
 
@@ -510,6 +543,9 @@ class FileWriter:
         and changes nothing; elsewhere it is only visible afterwards, so the length is
         left set and allocated in full.
         """
+
+    def flush(self) -> None:
+        """Wait for queued write-behind writes to this file, raising the first that failed."""
 
     def close(self) -> None:
         """Close the file. Idempotent, and waits for any writes still in flight."""

@@ -22,6 +22,7 @@
 #include "crc32.h"
 #include "sparse.h"
 #include "filewriter.h"
+#include "writebehind.h"
 #include "utils.h"
 #include "par2.h"
 
@@ -83,6 +84,24 @@ static PyMethodDef sabctools_methods[] = {
         (PyCFunction)(void (*)(void))filewriter_write_stats,
         METH_VARARGS | METH_KEYWORDS,
         "write_stats(reset=False)"
+    },
+    {
+        "set_write_behind",
+        (PyCFunction)(void (*)(void))writebehind_configure,
+        METH_VARARGS | METH_KEYWORDS,
+        "set_write_behind(threads, memory=0)"
+    },
+    {
+        "write_behind_stats",
+        (PyCFunction)(void (*)(void))writebehind_stats,
+        METH_VARARGS | METH_KEYWORDS,
+        "write_behind_stats(reset=False)"
+    },
+    {
+        "write_behind_trim",
+        writebehind_trim,
+        METH_NOARGS,
+        "write_behind_trim()"
     },
     {
         "bytearray_malloc",
