@@ -408,6 +408,7 @@ python_add_library(sabctools MODULE WITH_SOABI
     src/crc32.cc
     src/sparse.cc
     src/filewriter.cc
+    src/writebehind.cc
     src/utils.cc
     src/unlocked_ssl.cc
     $<TARGET_OBJECTS:par2_glue>
@@ -421,6 +422,13 @@ target_compile_definitions(sabctools PRIVATE SABCTOOLS_VERSION="${SABCTOOLS_VERS
 
 if(NOT MSVC)
     target_compile_options(sabctools PRIVATE -Wno-missing-field-initializers)
+endif()
+
+# Catches std::thread failing to start a writer
+if(MSVC)
+    set_source_files_properties(src/writebehind.cc PROPERTIES COMPILE_OPTIONS /EHsc)
+else()
+    set_source_files_properties(src/writebehind.cc PROPERTIES COMPILE_OPTIONS -fexceptions)
 endif()
 
 # The vendored archives go last: a static library only satisfies symbols already
