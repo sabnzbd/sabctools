@@ -454,11 +454,18 @@ static int NNTPResponse_traverse(NNTPResponse* self, visitproc visit, void* arg)
     return 0;
 }
 
+static void NNTPResponse_release_sink(NNTPResponse* self)
+{
+    PyObject* sink = self->sink;
+    self->sink = nullptr;
+    filewriter_stream_end(sink);
+}
+
 static int NNTPResponse_clear(NNTPResponse* self)
 {
     Py_CLEAR(self->data);
     Py_CLEAR(self->context);
-    Py_CLEAR(self->sink);
+    NNTPResponse_release_sink(self);
     Py_CLEAR(self->sink_error);
     Py_CLEAR(self->lines);
     Py_CLEAR(self->format);
@@ -1642,7 +1649,7 @@ static void Decoder_drop_pending(Decoder *self)
 {
     for (PendingRequest& request : self->pending) {
         Py_XDECREF(request.context);
-        Py_XDECREF(request.sink);
+        filewriter_stream_end(request.sink);
     }
     self->pending.clear();
 }
@@ -1790,6 +1797,7 @@ static bool Decoder_process_length(Decoder *self, Py_ssize_t length)
             }
 
             // Push completed decoder
+            NNTPResponse_release_sink(self->response);
             self->deque.push_back(self->response);
             self->response = nullptr;
 
@@ -1965,7 +1973,7 @@ static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
     request.block_size = block_size;
     request.max_end = max_end;
     Py_XINCREF(request.context);
-    Py_XINCREF(request.sink);
+    filewriter_stream_begin(request.sink);
     self->pending.push_back(request);
 
     Py_RETURN_NONE;
