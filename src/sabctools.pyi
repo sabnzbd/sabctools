@@ -58,13 +58,13 @@ def set_write_behind(threads: int, memory: int = 0) -> None:
 
     Up to memory bytes of staging buffers, at least one, are shared by every Decoder,
     allocated on first use. A decoder that finds all of them in use waits for a write to
-    finish. threads=0 turns it off for buffers taken from then on. Once started, the
-    thread count cannot change. The number of buffers can: buffers beyond a smaller
+    finish. threads=0 turns it off from the next decode call, one already running
+    finishes on the pool. Once started, the thread count cannot change. The number of buffers can: buffers beyond a smaller
     size are freed once idle.
 
-    A failed write-behind write cannot be reported on the response it came from, which
-    has already completed. It is recorded on the FileWriter: later responses to that
-    file report sink_failed, and FileWriter.flush() raises it.
+    A write-behind write that fails after the response it came from has completed cannot
+    be reported on that response. It is recorded on the FileWriter: later responses to
+    that file report sink_failed, and FileWriter.flush() raises it.
     """
 
 def write_behind_stats(reset: bool = False) -> WriteBehindStats: ...
@@ -525,6 +525,8 @@ class FileWriter:
     def __init__(self, path: str | bytes | PathLike) -> None:
         """Open path for writing, creating it if it does not exist."""
     closed: bool
+    in_use: bool
+    """A Decoder request or response is still streaming into this file"""
     path: Optional[str]
     size: int
     """Current length of the file, read from the owned handle"""
@@ -545,7 +547,11 @@ class FileWriter:
         """
 
     def flush(self) -> None:
-        """Wait for queued write-behind writes to this file, raising the first that failed."""
+        """Wait for queued write-behind writes to this file, raising the first that failed.
+
+        The failure stays: every later flush() raises it again and later write-behind
+        writes to the file are refused, so retry the ranges failed_ranges() lists
+        on a new FileWriter."""
 
     def failed_ranges(self) -> list[tuple[int, int]]:
         """Wait for queued write-behind writes to this file, then list the offset and length
