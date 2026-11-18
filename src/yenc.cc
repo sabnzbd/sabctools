@@ -757,7 +757,7 @@ static bool NNTPResponse_decode_chunk(NNTPResponse *instance, const char *buf, c
     const Py_ssize_t consumed = src - (buf + read);
     const Py_ssize_t decoded = out - dst;
 
-    // Both write paths keep only what fits: nothing of a body without a place, and
+    // Both write paths keep only what fits: nothing of a discarded body, and
     // nothing past the end the yEnc headers declare or past max_end. The rest is decoded
     // all the same, to stay in step with the stream, and the next chunk overwrites it.
     produced = instance->unplaced ? 0 : decoded;
@@ -1265,12 +1265,14 @@ static Py_ssize_t NNTPResponse_decode_buffer(Decoder *owner, NNTPResponse *insta
                     instance->unplaced = true;
                 } else {
                     // Where the body belongs, straight from its headers. One ending past
-                    // max_end does not fit the file, and a streamed one without valid
-                    // =ypart offsets has nowhere to go
+                    // max_end does not fit the file, a streamed one without valid
+                    // =ypart offsets has nowhere to go, and another part is not the
+                    // article that was asked for
                     instance->body_started = true;
                     instance->sink_offset = instance->part_begin;
                     instance->unplaced = (instance->max_end > 0 && instance->part_end > instance->max_end) ||
-                                         (instance->sink && instance->has_part && instance->part_size == 0);
+                                         (instance->sink && instance->has_part && instance->part_size == 0) ||
+                                         (instance->expected_part > 0 && instance->part > 0 && instance->part != instance->expected_part);
                     owner->hashing16k = instance->sink && !instance->unplaced && instance->part_begin == 0;
                     if (owner->hashing16k) {
                         hash16k_reset(&owner->hash16k);
@@ -1383,6 +1385,8 @@ static PyMemberDef NNTPResponse_members[] = {
     {"format", T_OBJECT, offsetof(NNTPResponse, format), READONLY, ""},
     {"file_name", T_OBJECT, offsetof(NNTPResponse, file_name), READONLY, ""},
     {"file_size", T_LONGLONG, offsetof(NNTPResponse, file_size), READONLY, ""},
+    {"part", T_PYSSIZET, offsetof(NNTPResponse, part), READONLY,
+     PyDoc_STR("The =ybegin part number, 0 when absent")},
     {"part_begin", T_LONGLONG, offsetof(NNTPResponse, part_begin), READONLY, ""},
     {"block_size", T_LONGLONG, offsetof(NNTPResponse, block_size), READONLY,
      PyDoc_STR("The block_size given to Decoder.expect(), 0 for none")},
@@ -1615,6 +1619,7 @@ Py_ssize_t Decoder_decode(Decoder *self, const char* data, const Py_ssize_t size
             instance->sink = request.sink;
             instance->block_size = request.block_size;
             instance->max_end = request.max_end;
+            instance->expected_part = request.part;
         }
         // Defensive, and deliberately so. A response that ran to the end of its body
         // has already flushed, so this is normally a no-op - but tp_clear drops a
@@ -1801,7 +1806,8 @@ static PyObject* Decoder_recv(Decoder *self, PyObject *sock)
  *
  * ``max_end`` bounds every body to the file: when the =ypart range ends beyond it, the
  * body is discarded, and no body keeps bytes past it or past its own range, on either
- * write path. None or 0 means no bound. ``block_size`` and ``max_end`` are keyword-only.
+ * write path. None or 0 means no bound. ``part`` discards a body whose =ybegin part= is
+ * another one. Everything after ``sink`` is keyword-only.
  *
  * Calls must be in the order the requests were sent. Nothing here can check that, but
  * keeping the queue on this side means it cannot drift against the responses the way
@@ -1809,13 +1815,14 @@ static PyObject* Decoder_recv(Decoder *self, PyObject *sock)
  */
 static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
 {
-    static const char* kwlist[] = {"context", "sink", "block_size", "max_end", NULL};
+    static const char* kwlist[] = {"context", "sink", "block_size", "max_end", "part", NULL};
     PyObject* context = nullptr;
     PyObject* sink = nullptr;
     PyObject* block_size_arg = Py_None;
     PyObject* max_end_arg = Py_None;
+    PyObject* part_arg = Py_None;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O$OO:expect", (char**)kwlist, &context, &sink, &block_size_arg, &max_end_arg))
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O$OOO:expect", (char**)kwlist, &context, &sink, &block_size_arg, &max_end_arg, &part_arg))
         return NULL;
 
     // None, like 0, means no split
@@ -1840,6 +1847,17 @@ static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
         }
     }
 
+    // None, like 0, means any part
+    Py_ssize_t part = 0;
+    if (part_arg != Py_None) {
+        part = PyLong_AsSsize_t(part_arg);
+        if (part == -1 && PyErr_Occurred()) return NULL;
+        if (part < 0) {
+            PyErr_SetString(PyExc_ValueError, "part must not be negative");
+            return NULL;
+        }
+    }
+
     if (sink == Py_None) sink = nullptr;
 
     // Checked rather than duck-typed: the write happens from C with the GIL released,
@@ -1854,6 +1872,7 @@ static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
     request.sink = sink;
     request.block_size = block_size;
     request.max_end = max_end;
+    request.part = part;
     Py_XINCREF(request.context);
     filewriter_stream_begin(request.sink);
     self->pending.push_back(request);
@@ -1937,7 +1956,7 @@ static PyMethodDef Decoder_methods[] = {
     {"recv", (PyCFunction)Decoder_recv, METH_O,
      PyDoc_STR("recv(sock)\n\nRead what a non-blocking socket has ready, up to the free space, and process it.")},
     {"expect", (PyCFunction)(void (*)(void))Decoder_expect, METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR("expect(context, sink=None, *, block_size=None, max_end=None)\n\nRecord a sent request and how its response should be handled.")},
+     PyDoc_STR("expect(context, sink=None, *, block_size=None, max_end=None, part=None)\n\nRecord a sent request and how its response should be handled.")},
     {"clear_expected", (PyCFunction)Decoder_clear_expected, METH_NOARGS,
      PyDoc_STR("clear_expected()\n\nForget every pending request.")},
     {NULL}

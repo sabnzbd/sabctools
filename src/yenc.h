@@ -115,6 +115,7 @@ typedef struct {
 	PyObject* sink;    // FileWriter to stream into, or NULL to build a bytearray
 	long long block_size; // split the CRC at multiples of this, 0 for none
 	long long max_end;    // offset a streamed body may not pass, 0 for none
+	Py_ssize_t part;      // the =ybegin part= the article must carry, 0 for any
 } PendingRequest;
 
 typedef struct {
@@ -135,6 +136,8 @@ typedef struct {
 	PyObject* file_name;
 	long long file_size;
 	Py_ssize_t part;
+	// The part given to expect(), 0 for any
+	Py_ssize_t expected_part;
 	long long part_begin;
 	long long part_end;
 	long long part_size;
@@ -156,7 +159,7 @@ typedef struct {
 	bool sink_failed;
 	// A body has started; a second one in the same response is discarded
 	bool body_started;
-	// The body has nowhere to go in the file, so nothing of it is kept
+	// The body has nowhere to go in the file or is of another part, so nothing of it is kept
 	bool unplaced;
 	// With a block size, the CRC of each piece of a yEnc body between multiples of it,
 	// counted from the start of the file. crc is combined from these as each ends.

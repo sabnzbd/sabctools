@@ -212,12 +212,12 @@ class TestSinkBounds:
         assert response.crc is not None
         assert open(target.path, "rb").read()[900:] == b"x" * 100
 
-    @pytest.mark.parametrize("argument", ["block_size", "max_end"])
+    @pytest.mark.parametrize("argument", ["block_size", "max_end", "part"])
     def test_negative_sizes_are_rejected(self, argument):
         with pytest.raises(ValueError):
             sabctools.Decoder(4096).expect("ctx", None, **{argument: -1})
 
-    @pytest.mark.parametrize("argument", ["block_size", "max_end"])
+    @pytest.mark.parametrize("argument", ["block_size", "max_end", "part"])
     def test_sizes_must_be_an_int_or_none(self, argument):
         with pytest.raises(TypeError):
             sabctools.Decoder(4096).expect("ctx", None, **{argument: "1000"})
@@ -954,3 +954,56 @@ class TestMd5Of16k:
         response = feed(decoder, build_article(self.payload[:1000]))[0]
         assert response.bytes_decoded == 1000
         assert response.md5of16k is None
+
+
+class TestExpectedPart:
+    payload = b"p" * 4096
+
+    @pytest.mark.parametrize("streamed", [True, False])
+    def test_another_part_is_not_kept(self, tmp_path, streamed):
+        target = sabctools.FileWriter(str(tmp_path / "target.bin")) if streamed else None
+        decoder = sabctools.Decoder(1 << 20)
+        decoder.expect("foreign", target, block_size=4096, part=11)
+        decoder.expect("good", target, part=2)
+        wire = build_article(self.payload, begin=4096 * 345, total=1 << 30, part=346)
+        wire += build_article(self.payload, begin=4096, total=1 << 30, part=2)
+        foreign, good = feed(decoder, wire)
+        if target:
+            target.close()
+
+        assert foreign.part == 346
+        assert foreign.bytes_decoded == 0
+        assert foreign.data is None
+        assert foreign.crc is None
+        assert foreign.block_crcs is None
+        assert foreign.sink_failed is False
+        assert good.part == 2
+        assert good.crc == zlib.crc32(self.payload)
+        if streamed:
+            assert os.path.getsize(target.path) == 4096 * 2
+        else:
+            assert good.data == self.payload
+
+    @pytest.mark.parametrize("part", [None, 0])
+    def test_without_a_part_nothing_is_checked(self, part):
+        decoder = sabctools.Decoder(1 << 20)
+        decoder.expect("foreign", part=2)
+        decoder.expect("unchecked", part=part)
+        foreign, unchecked = feed(decoder, build_article(self.payload, part=9) * 2)
+        assert foreign.crc is None
+        assert unchecked.part == 9
+        assert unchecked.crc == zlib.crc32(self.payload)
+
+    def test_a_single_part_article_is_not_checked(self):
+        encoded, crc = sabctools.yenc_encode(self.payload)
+        wire = (
+            b"222 0 <single>\r\n"
+            + f"=ybegin line=128 size={len(self.payload)} name=single.bin\r\n".encode()
+            + encoded
+            + f"\r\n=yend size={len(self.payload)} crc32={crc:08x}\r\n.\r\n".encode()
+        )
+        decoder = sabctools.Decoder(1 << 20)
+        decoder.expect("article", part=2)
+        response = feed(decoder, wire)[0]
+        assert response.part == 0
+        assert response.crc == crc
