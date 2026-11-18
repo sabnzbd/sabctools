@@ -436,9 +436,11 @@ class NNTPResponse:
     """Bytes consumed, including status line and yEnc headers"""
     bytes_decoded: int
     """Bytes kept: for yEnc only those within the declared range and max_end, the ones that
-    go to the file. 0 for a body with nowhere to go."""
+    go to the file. 0 for a discarded body."""
     file_name: Optional[str]
     file_size: int
+    part: int
+    """The =ybegin part number, 0 when absent"""
     part_begin: int
     part_end: int
     part_size: int
@@ -446,8 +448,8 @@ class NNTPResponse:
     data: Optional[bytearray]
     """The bytes kept, or None when they were streamed to a sink instead or none were kept"""
     crc: Optional[int]
-    """CRC of decoded data, None if does not match crc_expected, or when the body had
-    nowhere to go in the file and nothing was kept"""
+    """CRC of decoded data, None if does not match crc_expected, or when the body was
+    discarded"""
     crc_expected: Optional[int]
     """CRC is yEnc headers, None if not found"""
     md5of16k: Optional[bytes]
@@ -460,7 +462,7 @@ class NNTPResponse:
     between multiples of it, counted from the start of the file, in order, covering the
     bytes kept. Reported even when the article's CRC does not match. None without a block
     size, for uu, without valid =ypart offsets, where the pieces could not be kept, and for
-    a body with nowhere to go."""
+    a discarded body."""
     lines: Optional[list[str]]
     """NNTP lines from multi-line responses which are not yEnc headers/data e.g. ARTICLE/HEAD/CAPABILITIES"""
     format: Optional[EncodingFormat]
@@ -502,6 +504,7 @@ class Decoder:
         *,
         block_size: Optional[int] = None,
         max_end: Optional[int] = None,
+        part: Optional[int] = None,
     ) -> None:
         """Record that a request has been sent, so its response can be paired with it.
 
@@ -518,16 +521,19 @@ class Decoder:
         Both paths keep the same bytes: nothing past the end of the declared range or past
         `max_end`. `data`, `bytes_decoded` and `block_crcs` describe only what was kept,
         which is what goes to the file, while `crc` covers the whole body. A body whose
-        range ends past `max_end`, any body after the first in the same response, and a
-        streamed body with invalid =ypart offsets keep nothing, and `crc` is then None.
+        range ends past `max_end`, one of another `part`, any body after the first in the
+        same response, and a streamed body with invalid =ypart offsets keep nothing, and
+        `crc` is then None.
 
-        `block_size` and `max_end` are keyword-only, and None or 0 means unused.
+        `block_size`, `max_end` and `part` are keyword-only, and None or 0 means unused.
 
         `block_size`: `block_crcs` holds the CRC of each piece of the body between
         multiples of it, counted from the start of the file.
 
         `max_end`: the file offset no body may pass, such as the file size from the par2
         data.
+
+        `part`: the =ybegin part the article must carry. One without a part is not checked.
         """
 
     def clear_expected(self) -> None:
