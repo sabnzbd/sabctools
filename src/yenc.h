@@ -34,6 +34,7 @@
 #include <algorithm>
 
 #include "rapidyenc.h"
+#include "hash16k.h"
 
 /* Constants */
 #define YENC_LINESIZE    128
@@ -167,6 +168,9 @@ typedef struct {
 	uint32_t piece_crc;
 	long long piece_length;
 	bool pieces_dropped;
+	// MD5 of the first 16 KiB of a streamed body starting at offset 0
+	bool has_md5of16k;
+	unsigned char md5of16k[16];
 } NNTPResponse;
 
 typedef struct {
@@ -187,6 +191,9 @@ typedef struct {
 	Py_ssize_t staging_used;
 	// staging came from the write-behind pool and goes back to it
 	bool staging_pooled;
+	// Hashing the start of the body being streamed, for NNTPResponse.md5of16k
+	bool hashing16k;
+	Hash16k hash16k;
 } Decoder;
 
 #endif //SABCTOOLS_YENC_H

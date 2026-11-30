@@ -1,5 +1,6 @@
 import gc
 import glob
+import hashlib
 import os
 import sys
 import zlib
@@ -908,3 +909,48 @@ class TestInUse:
         decoder = sabctools.Decoder(4096)
         decoder.expect("article", None)
         assert writer.in_use is False
+
+
+class TestMd5Of16k:
+    payload = bytes(range(256)) * 300
+
+    @pytest.mark.parametrize("size", [1, 1000, 16383, 16384, 16385, 76800])
+    def test_matches_hashlib(self, writer, size):
+        payload = self.payload[:size]
+        decoder = sabctools.Decoder(1 << 20)
+        decoder.expect("article", writer)
+        response = feed(decoder, build_article(payload, total=len(payload) + 100))[0]
+        assert response.md5of16k == hashlib.md5(payload[:16384]).digest()
+
+    def test_split_across_reads_at_every_offset_in_the_first_16k(self, writer):
+        payload = self.payload[:20000]
+        wire = build_article(payload)
+        body_start = wire.index(b"\r\n", wire.index(b"=ypart")) + 2
+        encoded_16k = len(sabctools.yenc_encode(payload[:16384])[0])
+        expected = hashlib.md5(payload[:16384]).digest()
+        decoder = sabctools.Decoder(1 << 20)
+        for split in range(body_start, body_start + encoded_16k + 1):
+            decoder.expect(split, writer)
+            responses = feed(decoder, wire[:split]) + feed(decoder, wire[split:])
+            assert responses[0].md5of16k == expected, split
+
+    def test_reported_with_a_bad_crc(self, writer):
+        payload = self.payload[:1000]
+        decoder = sabctools.Decoder(1 << 20)
+        decoder.expect("article", writer)
+        response = feed(decoder, build_article(payload, crc=0))[0]
+        assert response.crc is None
+        assert response.md5of16k == hashlib.md5(payload).digest()
+
+    def test_none_when_the_part_does_not_start_the_file(self, writer):
+        decoder = sabctools.Decoder(1 << 20)
+        decoder.expect("article", writer)
+        response = feed(decoder, build_article(self.payload[:1000], begin=1))[0]
+        assert response.md5of16k is None
+
+    def test_none_without_a_sink(self):
+        decoder = sabctools.Decoder(1 << 20)
+        decoder.expect("article")
+        response = feed(decoder, build_article(self.payload[:1000]))[0]
+        assert response.bytes_decoded == 1000
+        assert response.md5of16k is None

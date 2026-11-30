@@ -410,6 +410,9 @@ class NNTPResponse:
     nowhere to go in the file and nothing was kept"""
     crc_expected: Optional[int]
     """CRC is yEnc headers, None if not found"""
+    md5of16k: Optional[bytes]
+    """MD5 of the first 16 KiB of decoded data (all of it, if shorter) of a yEnc body streamed
+    to a sink whose =ypart begin is 1. None otherwise, including for the in-memory path."""
     block_size: int
     """The block_size given to Decoder.expect(), 0 for none"""
     block_crcs: Optional[list[int]]

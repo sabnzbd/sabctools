@@ -1244,6 +1244,8 @@ static int add_int_enum(PyObject* m, const char* name, PyObject* members, PyObje
 }
 
 int par2_init(PyObject* m) {
+    ParParSetup();
+
     if (PyType_Ready(&Par2RepairerType) < 0)
         return 0;
 

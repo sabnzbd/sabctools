@@ -582,6 +582,18 @@ static PyObject* NNTPResponse_get_block_crcs(NNTPResponse* self, void *closure)
     return list;
 }
 
+/*
+ * Property getter for the 'md5of16k' attribute: the MD5 of the first 16 KiB of a body
+ * streamed to a sink from offset 0, or None
+ */
+static PyObject* NNTPResponse_get_md5of16k(NNTPResponse* self, void *closure)
+{
+    if (!self->has_md5of16k) {
+        Py_RETURN_NONE;
+    }
+    return PyBytes_FromStringAndSize(reinterpret_cast<const char*>(self->md5of16k), sizeof(self->md5of16k));
+}
+
 /**
  * Property getter for the 'crc_expected' attribute. Returns the CRC from yEnc footer.
  * 
@@ -879,6 +891,13 @@ static void NNTPResponse_decode_end(NNTPResponse *instance, const RapidYencDecod
     if (!instance->body) NNTPResponse_end_piece(instance);
 }
 
+/* Hand the MD5 of the start of the body to the response */
+static void NNTPResponse_end_hash16k(Decoder *owner, NNTPResponse *instance) {
+    hash16k_end(&owner->hash16k, instance->md5of16k);
+    instance->has_md5of16k = true;
+    owner->hashing16k = false;
+}
+
 /*
  * Decode a yEnc body straight into the sink.
  *
@@ -914,11 +933,22 @@ static bool NNTPResponse_decode_yenc_sink(Decoder *owner, NNTPResponse *instance
         Py_ssize_t produced;
         const bool more = NNTPResponse_decode_chunk(instance, buf, buf_len, read, owner->staging + owner->staging_used,
                                                     owner->staging_size - owner->staging_used, produced, end);
+        if (owner->hashing16k && produced > 0) {
+            const Py_ssize_t hashed = instance->bytes_decoded - produced;
+            hash16k_update(&owner->hash16k, owner->staging + owner->staging_used,
+                           std::min<Py_ssize_t>(produced, HASH16K_SIZE - hashed));
+            if (instance->bytes_decoded >= HASH16K_SIZE) {
+                NNTPResponse_end_hash16k(owner, instance);
+            }
+        }
         owner->staging_used += produced;
         if (!more) break;
     }
 
     NNTPResponse_decode_end(instance, end, read);
+    if (owner->hashing16k && !instance->body) {
+        NNTPResponse_end_hash16k(owner, instance);
+    }
     // The body is over, so whatever is still staged has to go out now. Leaving it
     // would lose the tail of the article: the buffer belongs to the connection, and
     // the next response resets it.
@@ -1327,6 +1357,10 @@ static Py_ssize_t NNTPResponse_decode_buffer(Decoder *owner, NNTPResponse *insta
                     instance->sink_offset = instance->part_begin;
                     instance->unplaced = (instance->max_end > 0 && instance->part_end > instance->max_end) ||
                                          (instance->sink && instance->has_part && instance->part_size == 0);
+                    owner->hashing16k = instance->sink && !instance->unplaced && instance->part_begin == 0;
+                    if (owner->hashing16k) {
+                        hash16k_reset(&owner->hash16k);
+                    }
                 }
                 if (!NNTPResponse_decode_yenc(owner, instance, buf, buf_len, read)) return -1;
                 if (instance->body) return read;  // Still decoding, need more data
@@ -1442,6 +1476,7 @@ static PyObject* NNTPResponse_new(PyTypeObject* type, PyObject* args, PyObject* 
     instance->piece_crc = 0;
     instance->piece_length = 0;
     instance->pieces_dropped = false;
+    instance->has_md5of16k = false;
 
     return reinterpret_cast<PyObject *>(instance);
 }
@@ -1490,6 +1525,7 @@ static PyGetSetDef NNTPResponse_gets_sets[] = {
     {"crc", (getter)NNTPResponse_get_crc, NULL, NULL, NULL},
     {"block_crcs", (getter)NNTPResponse_get_block_crcs, NULL, NULL, NULL},
     {"crc_expected", (getter)NNTPResponse_get_crc_expected, NULL, NULL, NULL},
+    {"md5of16k", (getter)NNTPResponse_get_md5of16k, NULL, NULL, NULL},
     {"format", (getter)NNTPResponse_get_format, NULL, NULL, NULL},
     {nullptr, nullptr, nullptr, nullptr, nullptr}
 };
@@ -1629,6 +1665,7 @@ static PyObject* Decoder_new(PyTypeObject* type, PyObject* args, PyObject* kwds)
     self->staging_size = 0;
     self->staging_used = 0;
     self->staging_pooled = false;
+    self->hashing16k = false;
 
     return reinterpret_cast<PyObject *>(self);
 }
