@@ -17,13 +17,14 @@
  */
 
 #include "par2_parpar.h"
+#include "hash16k.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <future>
 #include <memory>
-#include <mutex>
+#include <new>
 #include <vector>
 
 #include <par2/hasher.h>
@@ -33,6 +34,7 @@
 #include "gf16/controller_cpu.h"
 #include "gf16/gfmat_inv.h"
 #include "hasher/hasher.h"
+#include "hasher/hasher_md5crc_impl.h"
 
 namespace {
 
@@ -233,10 +235,26 @@ private:
 
 }  // namespace
 
-par2::Backends ParParBackends() {
-    static std::once_flag setup;
-    std::call_once(setup, [] { setup_hasher(); });
+void ParParSetup() {
+    setup_hasher();
+}
 
+static_assert(sizeof(MD5Single) <= sizeof(Hash16k::state), "Hash16k::state is too small for MD5Single");
+static_assert(alignof(MD5Single) <= alignof(Hash16k), "Hash16k is not aligned for MD5Single");
+
+void hash16k_reset(Hash16k* hash) {
+    new (hash->state) MD5Single();
+}
+
+void hash16k_update(Hash16k* hash, const void* data, size_t length) {
+    std::launder(reinterpret_cast<MD5Single*>(hash->state))->update(data, length);
+}
+
+void hash16k_end(Hash16k* hash, unsigned char digest[16]) {
+    std::launder(reinterpret_cast<MD5Single*>(hash->state))->end(digest);
+}
+
+par2::Backends ParParBackends() {
     par2::Backends backends;
     backends.processor = [](const par2::ProcessorConfig& config) {
         return std::unique_ptr<par2::Processor>(new ParParProcessor(config));

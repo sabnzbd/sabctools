@@ -21,6 +21,9 @@
 
 #include <par2/backends.h>
 
+// Picks ParPar's hashing kernels for this CPU
+void ParParSetup();
+
 // par2's Reed Solomon processor, hasher and MD5 stream, all built on ParPar's engines
 par2::Backends ParParBackends();
 
