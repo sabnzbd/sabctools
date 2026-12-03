@@ -353,3 +353,104 @@ def test_unlocked_ssl_recv_into_ref_counts_unchanged(client, buffer):
     after = [sys.getrefcount(x) for x in objects]
 
     assert after == before
+
+
+@pytest.fixture()
+def truncating_client(server):
+    """A client whose peer drops the TCP connection without close_notify"""
+    listener = socket.create_server((HOST, 0))
+
+    def serve():
+        conn, _ = listener.accept()
+        sslconn = server.context.wrap_socket(conn, server_side=True)
+        socket.socket(fileno=sslconn.detach()).close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    context.check_hostname = False
+    context.verify_mode = ssl.VerifyMode.CERT_NONE
+    with socket.create_connection(listener.getsockname()) as sock:
+        with context.wrap_socket(sock, server_hostname=HOST) as ssock:
+            ssock.setblocking(False)
+            yield ssock
+    thread.join()
+    listener.close()
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda sock: sabctools.unlocked_ssl_recv_into(sock, bytearray(1024)),
+        lambda sock: sabctools.Decoder(1024).recv(sock),
+    ],
+    ids=["unlocked_ssl_recv_into", "Decoder.recv"],
+)
+def test_failed_read_does_not_break_other_connections(client, truncating_client, read):
+    # A genuine read error leaves an entry on the thread's OpenSSL error queue,
+    # which must not turn a healthy connection's "nothing yet" into a fatal error
+    with pytest.raises(ssl.SSLWantReadError):
+        read(client)
+
+    deadline = time.monotonic() + 10
+    while True:
+        assert time.monotonic() < deadline, "truncation was not seen"
+        select.select([truncating_client], [], [], 1)
+        try:
+            read(truncating_client)
+        except ssl.SSLWantReadError:
+            continue
+        except OSError:
+            break
+
+    for _ in range(3):
+        with pytest.raises(ssl.SSLWantReadError):
+            read(client)
+
+    # CPython does not clear the queue before reading, so a stale entry would make it
+    # report a clean EOF (b"") on this healthy connection
+    with pytest.raises(ssl.SSLWantReadError):
+        client.recv(1024)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda sock: sabctools.unlocked_ssl_recv_into(sock, bytearray(1024)),
+        lambda sock: sabctools.Decoder(1024).recv(sock),
+    ],
+    ids=["unlocked_ssl_recv_into", "Decoder.recv"],
+)
+def test_cpython_oserror_does_not_break_reads(server, read):
+    # Before python/cpython#158313, a failed CPython send leaves its system error on the
+    # thread's OpenSSL error queue
+    server_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    server_context.load_cert_chain(certfile=server.certfile, keyfile=server.keyfile)
+    # Processing a session ticket would clear the queue
+    server_context.num_tickets = 0
+    client_context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    client_context.check_hostname = False
+    client_context.verify_mode = ssl.VerifyMode.CERT_NONE
+
+    def connect():
+        csock, ssock = socket.socketpair()
+        client = client_context.wrap_socket(csock, server_hostname=HOST, do_handshake_on_connect=False)
+        server_side = server_context.wrap_socket(ssock, server_side=True, do_handshake_on_connect=False)
+        thread = threading.Thread(target=server_side.do_handshake)
+        thread.start()
+        client.do_handshake()
+        thread.join()
+        return client, server_side
+
+    client, server_side = connect()
+    client2, server_side2 = connect()
+    with client, server_side, client2, server_side2:
+        server_side.close()
+        client.settimeout(10)
+        with pytest.raises(OSError):
+            while True:
+                client.send(b"x" * 1024)
+
+        client2.setblocking(False)
+        with pytest.raises(ssl.SSLWantReadError):
+            read(client2)

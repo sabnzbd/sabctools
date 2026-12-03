@@ -36,6 +36,7 @@ static int (*SSL_read_ex)(void*, void*, size_t, size_t*) = NULL;
 static int (*SSL_get_error)(void*, int) = NULL;
 static int (*SSL_get_shutdown)(void*) = NULL;
 static int (*SSL_pending)(const void*) = NULL;
+static void (*ERR_clear_error)(void) = NULL;
 static PyObject *SSLWantReadError = NULL;
 static PyObject *SSLWantWriteError = NULL;
 static PyTypeObject *SSLSocketType = NULL;
@@ -174,6 +175,7 @@ void openssl_init() {
     PyObject *_ssl_module_path = NULL;
     #if defined(_WIN32) || defined(__CYGWIN__)
     HMODULE openssl_handle = NULL;
+    HMODULE libcrypto_handle = NULL;
     #else
     void* openssl_handle = NULL;
     #endif
@@ -199,16 +201,24 @@ void openssl_init() {
 #if defined(_WIN32) || defined(__CYGWIN__)
 #ifdef _M_ARM64
     openssl_handle = GetModuleHandle(TEXT("libssl-3-arm64.dll"));
+    libcrypto_handle = GetModuleHandle(TEXT("libcrypto-3-arm64.dll"));
 #else
     openssl_handle = GetModuleHandle(TEXT("libssl-3.dll"));
-    if(!openssl_handle) openssl_handle = GetModuleHandle(TEXT("libssl-1_1.dll"));
+    libcrypto_handle = GetModuleHandle(TEXT("libcrypto-3.dll"));
+    if(!openssl_handle || !libcrypto_handle) {
+        openssl_handle = GetModuleHandle(TEXT("libssl-1_1.dll"));
+        libcrypto_handle = GetModuleHandle(TEXT("libcrypto-1_1.dll"));
+    }
 #endif
-    if(!openssl_handle) goto cleanup;
+    if(!openssl_handle || !libcrypto_handle) goto cleanup;
 
     SSL_read_ex = reinterpret_cast<decltype(SSL_read_ex)>(GetProcAddress(openssl_handle, "SSL_read_ex"));
     SSL_get_error = reinterpret_cast<decltype(SSL_get_error)>(GetProcAddress(openssl_handle, "SSL_get_error"));
     SSL_get_shutdown = reinterpret_cast<decltype(SSL_get_shutdown)>(GetProcAddress(openssl_handle, "SSL_get_shutdown"));
     SSL_pending = reinterpret_cast<decltype(SSL_pending)>(GetProcAddress(openssl_handle, "SSL_pending"));
+
+    // ERR_clear_error lives in libcrypto, not libssl
+    ERR_clear_error = reinterpret_cast<decltype(ERR_clear_error)>(GetProcAddress(libcrypto_handle, "ERR_clear_error"));
 #else
     // Find library at "import ssl; print(ssl._ssl.__file__)"
 
@@ -226,6 +236,7 @@ void openssl_init() {
     *(void**)&SSL_get_error = dlsym(openssl_handle, "SSL_get_error");
     *(void**)&SSL_get_shutdown = dlsym(openssl_handle, "SSL_get_shutdown");
     *(void**)&SSL_pending = dlsym(openssl_handle, "SSL_pending");
+    *(void**)&ERR_clear_error = dlsym(openssl_handle, "ERR_clear_error");
 #endif
 
 cleanup:
@@ -237,6 +248,7 @@ cleanup:
         SSL_get_error &&
         SSL_get_shutdown &&
         SSL_pending &&
+        ERR_clear_error &&
         SSLWantReadError &&
         SSLWantWriteError &&
         SSLSocketType &&
@@ -250,6 +262,7 @@ cleanup:
         SSL_get_error = NULL;
         SSL_get_shutdown = NULL;
         SSL_pending = NULL;
+        ERR_clear_error = NULL;
         PyErr_Clear(); // linking is optional; any failure results in openssl_linked=False
     }
 }
@@ -346,6 +359,8 @@ Py_ssize_t unlocked_ssl_read(PyObject *ssl_socket, char *buf, Py_ssize_t len, in
     int retval = 1, ssl_pending = 0;
     _PySSLError err;
     Py_BEGIN_ALLOW_THREADS;
+    // Older CPython leaves entries after raising OSError (python/cpython#158313)
+    ERR_clear_error();
     while (len > 0) {
         retval = SSL_read_ex(self->ssl, buf + count, (size_t)len, &readbytes);
         if (retval <= 0) break;
@@ -358,6 +373,10 @@ Py_ssize_t unlocked_ssl_read(PyObject *ssl_socket, char *buf, Py_ssize_t len, in
         ssl_pending = SSL_pending(self->ssl);
         err = _PySSL_errno(ssl_pending < 0, self->ssl, ssl_pending);
     }
+
+    // Like CPython, clear after a fatal error, or SSL_get_error() reports it for any connection on this thread
+    // After data was read it is not reported now; the next call fails on the connection's own state
+    if (err.ssl == SSL_ERROR_SSL || err.ssl == SSL_ERROR_SYSCALL) ERR_clear_error();
     Py_END_ALLOW_THREADS;
 #if PY_VERSION_HEX < SABCTOOLS_PY_HEX(3, 15)
     self->err = err;
