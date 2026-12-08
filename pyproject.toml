@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "sabctools"
-version = "10.4.1"
+version = "10.5.0"
 description = "C implementations of functions for use within SABnzbd"
 readme = "README.md"
 authors = [
