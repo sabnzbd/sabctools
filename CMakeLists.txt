@@ -292,7 +292,7 @@ endfunction()
 
 fetch_source(par2cmdline
     https://github.com/Parchive/par2cmdline.git
-    437d645b638a89a064f5a1f65759fcc920622d6a
+    20d0a2ba6c263962d13331e4085c004442f4d669
 )
 fetch_source(parpar
     https://github.com/animetosho/ParPar.git
