@@ -300,7 +300,7 @@ fetch_source(parpar
 )
 fetch_source(rapidyenc
     https://github.com/animetosho/rapidyenc.git
-    d223ecc92aa20e95e86827f341a7019ba7b62ecb
+    eddee0d0b9e589ae7b88c6d8acebb40fa85f5285
 )
 
 # Nothing is built for a source distribution
