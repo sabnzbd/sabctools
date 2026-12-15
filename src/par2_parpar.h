@@ -21,7 +21,7 @@
 
 #include <par2/backends.h>
 
-// par2's Reed Solomon processor and hasher, both built on ParPar's engines
+// par2's Reed Solomon processor, hasher and MD5 stream, all built on ParPar's engines
 par2::Backends ParParBackends();
 
 #endif // SABCTOOLS_PAR2_PARPAR_H
