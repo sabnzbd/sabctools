@@ -27,6 +27,7 @@
 #include <vector>
 
 #include <par2/hasher.h>
+#include <par2/md5stream.h>
 #include <par2/processor.h>
 
 #include "gf16/controller_cpu.h"
@@ -217,6 +218,19 @@ private:
     std::vector<uint8_t> results;
 };
 
+// par2's MD5Stream on ParPar's single MD5
+class ParParMD5Stream : public par2::MD5Stream {
+public:
+    void Reset() override { md5.reset(); }
+
+    void Update(const void* data, size_t length) override { md5.update(data, length); }
+
+    void Final(void* out) override { md5.end(out); }
+
+private:
+    MD5Single md5;
+};
+
 }  // namespace
 
 par2::Backends ParParBackends() {
@@ -230,5 +244,6 @@ par2::Backends ParParBackends() {
     backends.hasher = [](const par2::HasherConfig&) {
         return std::unique_ptr<par2::Hasher>(new ParParHasher());
     };
+    backends.md5stream = [] { return std::unique_ptr<par2::MD5Stream>(new ParParMD5Stream()); };
     return backends;
 }
