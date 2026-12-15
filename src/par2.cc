@@ -22,6 +22,7 @@
 #include <par2/libpar2.h>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <string>
 #include <utility>
@@ -628,6 +629,38 @@ static PyObject* Par2Repairer_block_checksums(Par2RepairerObject* self, PyObject
     return list;
 }
 
+/*
+ * The MD5 the set records for each block of one file, as 16 bytes, which is the hash par2
+ * itself checks a block by. None when block_checksums() would be.
+ */
+static PyObject* Par2Repairer_block_md5s(Par2RepairerObject* self, PyObject* arg) {
+    if (!ready_and_loaded(self, "block_md5s"))
+        return NULL;
+
+    std::string filename;
+    if (!name_from_python(arg, &filename))
+        return NULL;
+
+    std::vector<par2::u32> crcs;
+    std::vector<std::array<par2::u8, 16> > md5s;
+    if (!without_gil([&] { return self->verifier->GetBlockChecksums(filename, &crcs, &md5s); }))
+        Py_RETURN_NONE;
+
+    PyObject* list = PyList_New((Py_ssize_t)md5s.size());
+    if (list == NULL)
+        return NULL;
+
+    for (size_t i = 0; i < md5s.size(); i++) {
+        PyObject* value = PyBytes_FromStringAndSize((const char*)md5s[i].data(), 16);
+        if (value == NULL) {
+            Py_DECREF(list);
+            return NULL;
+        }
+        PyList_SET_ITEM(list, (Py_ssize_t)i, value);
+    }
+    return list;
+}
+
 static PyObject* Par2Repairer_repair(Par2RepairerObject* self, PyObject* Py_UNUSED(ignored)) {
     if (!ready_and_loaded(self, "repair"))
         return NULL;
@@ -817,6 +850,10 @@ static PyMethodDef Par2Repairer_methods[] = {
      "block_checksums(filename) -> list[int] | None\n\nThe CRC32 the set records for each\n"
      "block of that file, one entry per block from block 0. None when the set does not\n"
      "describe the file. Requires load() first."},
+    {"block_md5s", (PyCFunction)Par2Repairer_block_md5s, METH_O,
+     "block_md5s(filename) -> list[bytes] | None\n\nThe MD5 the set records for each block\n"
+     "of that file, one entry per block from block 0. None when the set does not describe\n"
+     "the file. Requires load() first."},
     {"verify", (PyCFunction)Par2Repairer_verify, METH_NOARGS,
      "verify() -> Par2Result\n\nScan the source files. Requires load() first. May be called\n"
      "more than once; each call is a fresh pass."},

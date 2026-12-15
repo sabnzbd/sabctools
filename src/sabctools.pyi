@@ -257,6 +257,14 @@ class Par2Repairer:
         the par2 set. Call after load().
         """
 
+    def block_md5s(self, filename: str) -> Optional[list[bytes]]:
+        """The MD5 the set records for each block of that file, 16 bytes each, from block 0.
+
+        The hash par2 itself checks a block by, so a caller can check a block it wrote
+        before vouching for it. The final block is hashed padded out to block_size with
+        zeroes, as for block_checksums(). None when block_checksums() would be.
+        """
+
     def verify_file(self, filename: str) -> Par2Result:
         """Scan one file as it becomes available, reading nothing else.
 
