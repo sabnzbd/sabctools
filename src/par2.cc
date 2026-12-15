@@ -675,9 +675,12 @@ static PyObject* Par2Repairer_repair(Par2RepairerObject* self, PyObject* Py_UNUS
     }
 
     /* par2's pass over the files it rebuilt is skipped when
-       skip_repaired_verification is set and set_known_blocks() said a block is present */
+       skip_repaired_verification is set and set_known_blocks() said a block is present,
+       but not while set_damaged_ranges() is in use, as that pass is what finds ranges
+       which left damage out */
     bool vouched = false;
-    if (self->skip_repaired_verification) {
+    if (self->skip_repaired_verification &&
+        without_gil([&] { return self->verifier->GetDamagedRanges(); }).empty()) {
         const std::map<std::string, std::vector<par2::KnownBlock> > known =
             without_gil([&] { return self->verifier->GetKnownBlocks(); });
         for (std::map<std::string, std::vector<par2::KnownBlock> >::const_iterator it = known.begin();
@@ -821,6 +824,103 @@ static PyObject* Par2Repairer_set_known_blocks(Par2RepairerObject* self, PyObjec
     Py_RETURN_NONE;
 }
 
+/*
+ * Tell the repair which bytes of each file are damaged, as a mapping of
+ * {filename: [(offset, length)]}.
+ *
+ * A block the verify does not find, and which a range touches, is then rebuilt only within
+ * its ranges, so a repair needs as many recovery blocks as the most blocks damaged at any
+ * one offset within a block. Only applies to a file repaired in place.
+ *
+ * Trust is the caller's to give, as for set_known_blocks(): ranges may say more is damaged
+ * than is, but must not say less. Files not listed keep the default behaviour, and
+ * anything a previous call named and this one does not is forgotten.
+ */
+static PyObject* Par2Repairer_set_damaged_ranges(Par2RepairerObject* self, PyObject* mapping) {
+    if (!ready_and_loaded(self, "set_damaged_ranges"))
+        return NULL;
+    PyObject* items = PyMapping_Items(mapping);
+    if (items == NULL) {
+        if (PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            PyErr_Clear();
+            PyErr_SetString(PyExc_TypeError, "set_damaged_ranges() takes a mapping of {filename: ranges}");
+        }
+        return NULL;
+    }
+
+    std::map<std::string, std::vector<par2::Par2ByteRange> > damaged;
+
+    bool failed = false;
+    for (Py_ssize_t item = 0; item < PyList_GET_SIZE(items) && !failed; item++) {
+        PyObject *key, *value;
+        std::string filename;
+        if (!PyArg_ParseTuple(PyList_GET_ITEM(items, item), "OO", &key, &value) ||
+            !name_from_python(key, &filename)) {
+            failed = true;
+            break;
+        }
+
+        PyObject* sequence = PySequence_Fast(value, "ranges must be a sequence of (offset, length)");
+        if (sequence == NULL) {
+            failed = true;
+            break;
+        }
+
+        Py_ssize_t count = PySequence_Fast_GET_SIZE(sequence);
+        std::vector<par2::Par2ByteRange> ranges;
+        ranges.reserve((size_t)count);
+        for (Py_ssize_t i = 0; i < count && !failed; i++) {
+            PyObject *offset, *length;
+            if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(sequence, i), "O!O!;a range is (offset, length)",
+                                  &PyLong_Type, &offset, &PyLong_Type, &length)) {
+                failed = true;
+                break;
+            }
+            par2::Par2ByteRange range;
+            range.offset = PyLong_AsUnsignedLongLong(offset);
+            range.length = PyLong_AsUnsignedLongLong(length);
+            failed = PyErr_Occurred() != NULL;
+            ranges.push_back(range);
+        }
+        Py_DECREF(sequence);
+
+        damaged[filename] = ranges;
+    }
+    Py_DECREF(items);
+    if (failed)
+        return NULL;
+
+    bool refused = false;
+    std::string refused_name;
+    without_gil([&] {
+        const std::map<std::string, std::vector<par2::Par2ByteRange> > given = self->verifier->GetDamagedRanges();
+        for (std::map<std::string, std::vector<par2::Par2ByteRange> >::const_iterator it = given.begin();
+             it != given.end(); ++it) {
+            if (damaged.find(it->first) == damaged.end())
+                self->verifier->SetDamagedRanges(it->first, std::vector<par2::Par2ByteRange>());
+        }
+
+        for (std::map<std::string, std::vector<par2::Par2ByteRange> >::const_iterator it = damaged.begin();
+             it != damaged.end(); ++it) {
+            if (!self->verifier->SetDamagedRanges(it->first, it->second) && !refused) {
+                refused = true;
+                refused_name = it->first;
+            }
+        }
+    });
+
+    if (refused) {
+        PyObject* name = name_to_python(refused_name);
+        if (name != NULL) {
+            PyErr_Format(PyExc_KeyError, "the par2 set does not describe %R", name);
+            Py_DECREF(name);
+        }
+        return NULL;
+    }
+
+    Py_RETURN_NONE;
+}
+
 static PyObject* Par2Repairer_cancel(Par2RepairerObject* self, PyObject* Py_UNUSED(ignored)) {
     if (self->verifier)
         self->verifier->Cancel();
@@ -854,6 +954,10 @@ static PyMethodDef Par2Repairer_methods[] = {
      "block_md5s(filename) -> list[bytes] | None\n\nThe MD5 the set records for each block\n"
      "of that file, one entry per block from block 0. None when the set does not describe\n"
      "the file. Requires load() first."},
+    {"set_damaged_ranges", (PyCFunction)Par2Repairer_set_damaged_ranges, METH_O,
+     "set_damaged_ranges(mapping)\n\nTake {filename: [(offset, length)]} as the bytes known\n"
+     "to be damaged, so a block damaged in part costs a recovery block only where its\n"
+     "damage lies. Applies to files repaired in place. Call after load()."},
     {"verify", (PyCFunction)Par2Repairer_verify, METH_NOARGS,
      "verify() -> Par2Result\n\nScan the source files. Requires load() first. May be called\n"
      "more than once; each call is a fresh pass."},
@@ -966,12 +1070,17 @@ static PyObject* get_cancelled(Par2RepairerObject* self, void*) {
     return PyBool_FromLong(self->cancelled);
 }
 
+static PyObject* get_recovery_blocks_needed(Par2RepairerObject* self, void*) {
+    par2::Par2VerifyResult result;
+    return PyLong_FromUnsignedLong(verify_result(self, &result) ? result.recoveryblocksneeded : 0);
+}
+
 /* True when there is enough recovery data to rebuild what is missing */
 static PyObject* get_repair_possible(Par2RepairerObject* self, void*) {
     par2::Par2VerifyResult result;
     if (!verify_result(self, &result))
         Py_RETURN_FALSE;
-    return PyBool_FromLong(result.recoveryblockcount >= result.missingblockcount);
+    return PyBool_FromLong(result.recoveryblockcount >= result.recoveryblocksneeded);
 }
 
 static PyObject* get_in_place_files(Par2RepairerObject* self, void*) {
@@ -1159,6 +1268,9 @@ static int set_warning_callback(Par2RepairerObject* self, PyObject* value, void*
 static PyGetSetDef Par2Repairer_getset[] = {
     {"missing_block_count", (getter)get_missing_block_count, NULL,
      "Blocks that need reconstructing.", NULL},
+    {"recovery_blocks_needed", (getter)get_recovery_blocks_needed, NULL,
+     "Recovery blocks a repair needs, which damaged ranges can make fewer than "
+     "missing_block_count.", NULL},
     {"available_block_count", (getter)get_available_block_count, NULL,
      "Undamaged source blocks found.", NULL},
     {"source_block_count", (getter)get_source_block_count, NULL, "Blocks in the complete set.",
