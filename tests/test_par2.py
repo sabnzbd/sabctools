@@ -24,6 +24,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import types
 import zlib
 
 import pytest
@@ -468,6 +469,177 @@ class TestPar2KnownBlocks:
         rep.load()
         with pytest.raises(TypeError):
             rep.set_known_blocks([("alpha.bin", [True])])
+
+
+class TestPar2DamagedRanges:
+    """Blocks damaged only in part, repaired column by column within the block."""
+
+    @staticmethod
+    def damage_staggered(path, blocks, blocksize=64):
+        """Flip one 16 bit word in each of the first `blocks` blocks, at a different offset in
+        each of 32 blocks in turn, and return the ranges damaged"""
+        ranges = []
+        with open(path, "r+b") as f:
+            for block in range(blocks):
+                offset = block * blocksize + (block % (blocksize // 2)) * 2
+                f.seek(offset)
+                word = f.read(2)
+                f.seek(offset)
+                f.write(bytes(b ^ 0xFF for b in word))
+                ranges.append((offset, 2))
+        return ranges
+
+    def test_more_damaged_blocks_than_recovery_blocks_repair(self, par2set, digests):
+        # 800 damaged blocks is more than the 576 recovery blocks, but no more than 25 of
+        # them are damaged at any one offset
+        ranges = self.damage_staggered(os.path.join(par2set, "alpha.bin"), 800)
+
+        rep = repairer(par2set)
+        rep.load()
+        assert rep.verify() == sabctools.Par2Result.REPAIR_NOT_POSSIBLE
+        assert rep.missing_block_count == 800
+        assert rep.recovery_blocks_needed == 800
+        assert not rep.repair_possible
+
+        rep.set_damaged_ranges({"alpha.bin": ranges})
+        assert rep.missing_block_count == 800
+        assert rep.recovery_blocks_needed == 25
+        assert rep.repair_possible
+        assert rep.repair() == sabctools.Par2Result.SUCCESS
+        assert rep.in_place_files == ["alpha.bin"]
+        for name in DATA_FILES:
+            assert md5(os.path.join(par2set, name)) == digests[name]
+
+    @pytest.mark.parametrize("threads", [1, 4])
+    def test_regions_needing_more_outputs_repair(self, par2set, digests, threads):
+        # Region by region through a block, 1 block damaged, then 10, then 30
+        ranges = [(0, 2)]
+        ranges += [(block * 64 + 8, 32) for block in range(1, 11)]
+        ranges += [(block * 64 + 50, 2) for block in range(11, 41)]
+        with open(os.path.join(par2set, "alpha.bin"), "r+b") as f:
+            for offset, length in ranges:
+                f.seek(offset)
+                flipped = bytes(b ^ 0xFF for b in f.read(length))
+                f.seek(offset)
+                f.write(flipped)
+
+        rep = repairer(par2set, threads=threads)
+        rep.load()
+        rep.set_damaged_ranges({"alpha.bin": ranges})
+        rep.verify()
+        assert rep.missing_block_count == 41
+        assert rep.recovery_blocks_needed == 30
+        assert rep.repair() == sabctools.Par2Result.SUCCESS
+        assert md5(os.path.join(par2set, "alpha.bin")) == digests["alpha.bin"]
+
+    @pytest.mark.parametrize("threads", [1, 4])
+    def test_an_erased_set_shared_by_regions_apart_repairs(self, par2set, digests, threads):
+        # Blocks 0 to 9 are damaged at both ends and blocks 10 to 19 in the middle, so the
+        # regions at either end of a block erase the same blocks with another between them
+        ranges = [(block * 64, 4) for block in range(10)]
+        ranges += [(block * 64 + 60, 4) for block in range(10)]
+        ranges += [(block * 64 + 30, 4) for block in range(10, 20)]
+        with open(os.path.join(par2set, "alpha.bin"), "r+b") as f:
+            for offset, length in ranges:
+                f.seek(offset)
+                flipped = bytes(b ^ 0xFF for b in f.read(length))
+                f.seek(offset)
+                f.write(flipped)
+
+        rep = repairer(par2set, threads=threads)
+        rep.load()
+        rep.set_damaged_ranges({"alpha.bin": ranges})
+        rep.verify()
+        assert rep.recovery_blocks_needed == 10
+        assert rep.repair() == sabctools.Par2Result.SUCCESS
+        assert md5(os.path.join(par2set, "alpha.bin")) == digests["alpha.bin"]
+
+    def test_without_in_place_repair_blocks_are_rebuilt_whole(self, par2set, digests):
+        ranges = self.damage_staggered(os.path.join(par2set, "alpha.bin"), 100)
+
+        rep = repairer(par2set, in_place_repair=False)
+        rep.load()
+        rep.set_damaged_ranges({"alpha.bin": ranges})
+        assert rep.verify() == sabctools.Par2Result.REPAIR_POSSIBLE
+        assert rep.recovery_blocks_needed == rep.missing_block_count == 100
+        assert rep.repair() == sabctools.Par2Result.SUCCESS
+        assert md5(os.path.join(par2set, "alpha.bin")) == digests["alpha.bin"]
+
+    def test_an_empty_mapping_forgets_the_ranges(self, par2set):
+        ranges = self.damage_staggered(os.path.join(par2set, "alpha.bin"), 100)
+
+        rep = repairer(par2set)
+        rep.load()
+        rep.set_damaged_ranges({"alpha.bin": ranges})
+        rep.verify()
+        assert rep.recovery_blocks_needed == 4
+        rep.set_damaged_ranges({})
+        assert rep.recovery_blocks_needed == 100
+
+    def test_a_file_outside_the_set_is_refused(self, par2set):
+        rep = repairer(par2set)
+        rep.load()
+        with pytest.raises(KeyError):
+            rep.set_damaged_ranges({"not-in-the-set.bin": [(0, 2)]})
+
+    def test_an_empty_list_forgets_the_file(self, par2set):
+        ranges = self.damage_staggered(os.path.join(par2set, "alpha.bin"), 100)
+
+        rep = repairer(par2set)
+        rep.load()
+        rep.set_damaged_ranges({"alpha.bin": ranges})
+        rep.set_damaged_ranges({"alpha.bin": []})
+        rep.verify()
+        assert rep.recovery_blocks_needed == 100
+
+    def test_any_mapping_is_taken(self, par2set):
+        ranges = self.damage_staggered(os.path.join(par2set, "alpha.bin"), 100)
+
+        rep = repairer(par2set)
+        rep.load()
+        rep.set_damaged_ranges(types.MappingProxyType({"alpha.bin": ranges}))
+        rep.verify()
+        assert rep.recovery_blocks_needed == 4
+
+    def test_a_mapping_is_required(self, par2set):
+        rep = repairer(par2set)
+        rep.load()
+        with pytest.raises(TypeError):
+            rep.set_damaged_ranges([("alpha.bin", [(0, 2)])])
+
+    @pytest.mark.parametrize("ranges", [[(0,)], [("0", 2)], [(-1, 2)], 5])
+    def test_malformed_ranges_are_refused(self, par2set, ranges):
+        rep = repairer(par2set)
+        rep.load()
+        with pytest.raises((TypeError, OverflowError)):
+            rep.set_damaged_ranges({"alpha.bin": ranges})
+
+    def test_before_load_is_rejected(self, par2set):
+        rep = repairer(par2set)
+        with pytest.raises(RuntimeError):
+            rep.set_damaged_ranges({})
+
+    def test_under_reported_damage_fails_the_repair(self, par2set, digests):
+        path = os.path.join(par2set, "alpha.bin")
+        ranges = self.damage_staggered(path, 10)
+        # Damage block 3 a second time, at an offset no range names
+        with open(path, "r+b") as f:
+            f.seek(3 * 64 + 40)
+            f.write(b"\xde\xad")
+
+        rep = repairer(par2set)
+        rep.load()
+        # Vouching for a file would otherwise skip the pass over the repaired files
+        rep.set_known_blocks({"gamma.bin": [True] * 320})
+        rep.set_damaged_ranges({"alpha.bin": ranges})
+        rep.verify()
+        assert rep.repair() == sabctools.Par2Result.REPAIR_FAILED
+
+        # The same blocks rebuilt whole
+        rep.set_known_blocks({})
+        assert rep.verify() == sabctools.Par2Result.REPAIR_POSSIBLE
+        assert rep.repair() == sabctools.Par2Result.SUCCESS
+        assert md5(path) == digests["alpha.bin"]
 
 
 class TestPar2VerifyFile:

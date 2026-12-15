@@ -232,6 +232,32 @@ class Par2Repairer:
         zeroes, as for block_checksums(). None when block_checksums() would be.
         """
 
+    def set_damaged_ranges(self, mapping: Mapping[str, Sequence[tuple[int, int]]]) -> None:
+        """Take {filename: [(offset, length), ...]} as the bytes of each file known to be damaged.
+
+        A block verify() does not find, and which a range touches, is then rebuilt only
+        within its ranges and read like an intact block everywhere else. A repair needs
+        as many recovery blocks as the most blocks damaged at any one offset within a
+        block, which recovery_blocks_needed gives, rather than one for every damaged
+        block. Ranges are rounded out to whole 16 bit words and clipped to the file.
+
+        Only the damaged ranges are written, so this applies only to a file repaired in
+        place. With `in_place_repair` off or `skip_data` on, the blocks the ranges touch are
+        rebuilt whole.
+
+        The ranges are trusted without being checked. They may say more is damaged than
+        is, but must not say less: damage no range names, in a block a range touches,
+        stays in the file and makes the blocks rebuilt at the same offsets wrong. The
+        pass over the rebuilt files then fails the repair with REPAIR_FAILED, so while
+        ranges are given that pass is made even with `skip_repaired_verification`. Repair
+        again without the ranges to rebuild those blocks whole.
+
+        Files not listed keep the default behaviour, and an empty mapping, or an empty
+        list for a file, forgets what an earlier call said. Raises KeyError for ranges
+        given for a file the set does not describe.
+        Call after load(); a repair() which goes ahead forgets them.
+        """
+
     def verify_file(self, filename: str) -> Par2Result:
         """Scan one file as it becomes available, reading nothing else.
 
@@ -309,6 +335,12 @@ class Par2Repairer:
 
     missing_block_count: int
     """Blocks that need reconstructing"""
+    recovery_blocks_needed: int
+    """Recovery blocks a repair needs.
+
+    missing_block_count unless set_damaged_ranges() makes it fewer, and known before any
+    recovery block is loaded.
+    """
     available_block_count: int
     """Undamaged source blocks found"""
     source_block_count: int
@@ -338,7 +370,7 @@ class Par2Repairer:
     whatever the client chose to write; bytes that are not UTF-8 are replaced.
     """
     repair_possible: bool
-    """Whether enough recovery blocks are available to repair"""
+    """Whether recovery_block_count is at least recovery_blocks_needed"""
     cancelled: bool
     """Whether cancel() was called"""
     quick_verified_files: int
