@@ -168,6 +168,25 @@ class TestPar2SetChecksums:
                 block = data[index * blocksize : (index + 1) * blocksize].ljust(blocksize, b"\0")
                 assert zlib.crc32(block) == crc
 
+    def test_block_md5s_match_the_data(self, par2set):
+        rep = repairer(par2set)
+        rep.load()
+        blocksize = rep.block_size
+        for entry in rep.files:
+            md5s = rep.block_md5s(entry["name"])
+            assert len(md5s) == entry["blocks"]
+            with open(os.path.join(par2set, entry["name"]), "rb") as f:
+                data = f.read()
+            for index, digest in enumerate(md5s):
+                # par2 hashes the final block padded out to the block size
+                block = data[index * blocksize : (index + 1) * blocksize].ljust(blocksize, b"\0")
+                assert hashlib.md5(block).digest() == digest
+
+    def test_block_md5s_of_a_file_outside_the_set_is_none(self, par2set):
+        rep = repairer(par2set)
+        rep.load()
+        assert rep.block_md5s("not-in-the-set.bin") is None
+
     def test_block_checksums_of_a_file_outside_the_set_is_none(self, par2set):
         rep = repairer(par2set)
         rep.load()
