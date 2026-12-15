@@ -58,7 +58,10 @@ public:
         return proc.setRecoverySlices(outputcount);
     }
 
-    void SetChunkLength(size_t length) override { proc.setCurrentSliceSize(length); }
+    void SetChunkLength(size_t length) override {
+        chunklength = length;
+        proc.setCurrentSliceSize(length);
+    }
 
     void ResetOutput() override { proc.discardOutput(); }
 
@@ -82,27 +85,39 @@ public:
 
     void WaitForAdd() override { proc.waitForAdd(); }
 
+    // Inputs, the end of a pass and outputs go to the CPU backend directly, without the thread
+    // PAR2Proc starts on every call to combine its backends' futures
     std::future<void> AddInput(const void* data, size_t length, uint32_t inputindex, const uint16_t* factors) override {
         if (factors)
-            return proc.addInput(data, length, factors);
+            return cpu.addInput(data, length, factors, false);
 
         if (ownerasures) {
             column.resize(outputcount);
             for (uint32_t output = 0; output < outputcount; output++)
                 column[output] = matrix.GetFactor((uint16_t)inputindex, (uint16_t)output);
-            return proc.addInput(data, length, column.data());
+            return cpu.addInput(data, length, column.data(), false);
         }
 
-        return proc.addInput(data, length, (uint16_t)inputindex);
+        return cpu.addInput(data, length, (uint16_t)inputindex, false);
     }
 
-    void EndInput() override { proc.endInput().get(); }
+    void EndInput() override {
+        cpu.flush();
+        cpu.endInput().get();
+    }
 
-    bool GetOutput(uint32_t index, void* out) override { return proc.getOutput(index, out).get(); }
+    bool GetOutput(uint32_t index, void* out) override {
+        if (!cpu._hasAdded()) {
+            memset(out, 0, chunklength);
+            return true;
+        }
+        return cpu.getOutput(index, out).get();
+    }
 
 private:
     uint32_t numthreads;
     uint32_t outputcount = 0;
+    size_t chunklength = 0;
     bool ownerasures = false;
     PAR2Proc proc;
     PAR2ProcCPU cpu;
