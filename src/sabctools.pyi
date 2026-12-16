@@ -544,9 +544,8 @@ class FileWriter:
     def preallocate(self, length: int) -> None:
         """Set the file length, marking it sparse first where the filesystem requires it.
 
-        Raises SparseUnsupported if the filesystem cannot. Windows knows before it acts
-        and changes nothing; elsewhere it is only visible afterwards, so the length is
-        left set and allocated in full.
+        Raises SparseUnsupported on Windows if the filesystem cannot, changing nothing.
+        Elsewhere the length is set whether or not the filesystem keeps the holes.
         """
 
     def flush(self) -> None:
