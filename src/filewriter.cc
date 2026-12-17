@@ -61,6 +61,7 @@ static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), P
     new (&self->async_closed) std::atomic<bool>(false);
     new (&self->failed_lock) std::mutex();
     new (&self->failed) std::vector<std::pair<long long, Py_ssize_t>>();
+    new (&self->queued) std::vector<std::pair<long long, long long>>();
     self->pool_held = false;
     self->failure_unreported = false;
     return (PyObject *)self;
@@ -169,6 +170,7 @@ static void FileWriter_dealloc(FileWriter *self) {
     self->lock.~shared_mutex();
     self->failed_lock.~mutex();
     self->failed.~vector();
+    self->queued.~vector();
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
@@ -284,6 +286,7 @@ static PyObject *FileWriter_write(FileWriter *self, PyObject *args) {
     unsigned long error_code = 0;
 
     Py_BEGIN_ALLOW_THREADS
+    writebehind_wait_overlapping(self, offset, offset + data.len);
     written_total = filewriter_write_raw(self, (const char *)data.buf, data.len, offset, &was_closed, &error_code);
     Py_END_ALLOW_THREADS
 
@@ -323,6 +326,7 @@ static PyObject *FileWriter_preallocate(FileWriter *self, PyObject *arg) {
 #endif
 
     Py_BEGIN_ALLOW_THREADS
+    writebehind_drain(self);
     {
         std::shared_lock<std::shared_mutex> guard(self->lock);
 

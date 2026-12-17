@@ -727,6 +727,8 @@ static void NNTPResponse_flush_sink_nogil(Decoder *owner, NNTPResponse *instance
             owner->staging_pooled = false;
         }
     } else {
+        writebehind_wait_overlapping(writer, static_cast<long long>(instance->sink_offset),
+                                     static_cast<long long>(instance->sink_offset) + length);
         written = filewriter_write_raw(writer, owner->staging, length,
                                        static_cast<long long>(instance->sink_offset), &was_closed, &error_code);
     }

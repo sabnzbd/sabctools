@@ -408,3 +408,58 @@ class TestLifetime:
         del writer
         gc.collect()
         assert reference() is None
+
+
+class TestOrdering:
+    # Two writer threads race to land jobs in any order, so each case is repeated
+    ROUNDS = 50
+
+    def queue(self, writer, payload, begin=0, total=None):
+        decoder = sabctools.Decoder(STAGING)
+        decoder.expect("queued", writer)
+        feed(decoder, build_article(payload, begin=begin, total=total))
+
+    def test_a_later_overlapping_stream_lands_over_an_earlier_one(self, tmp_path):
+        for round in range(self.ROUNDS):
+            writer = sabctools.FileWriter(str(tmp_path / ("refetched%d.bin" % round)))
+            first, second = os.urandom(STAGING), os.urandom(1000)
+            wires = [build_article(first), build_article(second, total=STAGING)]
+            decoders = [sabctools.Decoder(STAGING), sabctools.Decoder(STAGING)]
+            for decoder in decoders:
+                decoder.expect("queued", writer)
+            # Queued microseconds apart, so the short second job can finish first
+            for decoder, wire in zip(decoders, wires):
+                feed(decoder, wire)
+            writer.close()
+
+            assert open(writer.path, "rb").read() == second + first[1000:]
+
+    def test_a_direct_write_lands_over_a_queued_one(self, tmp_path):
+        for round in range(self.ROUNDS):
+            writer = sabctools.FileWriter(str(tmp_path / ("direct%d.bin" % round)))
+            queued, direct = os.urandom(2 * STAGING), os.urandom(2 * STAGING)
+            self.queue(writer, queued)
+            writer.write(direct, 0)
+            writer.close()
+
+            assert open(writer.path, "rb").read() == direct
+
+    def test_preallocate_lands_after_queued_writes(self, tmp_path):
+        for round in range(self.ROUNDS):
+            writer = sabctools.FileWriter(str(tmp_path / ("sized%d.bin" % round)))
+            payload = os.urandom(2 * STAGING)
+            self.queue(writer, payload)
+            writer.preallocate(100)
+            writer.close()
+
+            assert open(writer.path, "rb").read() == payload[:100]
+
+    def test_writes_to_other_ranges_do_not_wait(self, tmp_path):
+        writer = sabctools.FileWriter(str(tmp_path / "apart.bin"))
+        payloads = [os.urandom(STAGING) for _ in range(4)]
+        for index, payload in enumerate(payloads[:2]):
+            self.queue(writer, payload, begin=index * STAGING, total=4 * STAGING)
+        writer.write(b"".join(payloads[2:]), 2 * STAGING)
+        writer.close()
+
+        assert open(writer.path, "rb").read() == b"".join(payloads)
