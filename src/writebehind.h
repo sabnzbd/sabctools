@@ -45,8 +45,15 @@ char *writebehind_acquire(bool wait);
 
 void writebehind_release(char *buffer);
 
-/* Queue a write of length bytes of buffer at offset. The pool takes the buffer back afterwards. */
+/*
+ * Queue a write of length bytes of buffer at offset, once no queued write to this writer
+ * overlaps it, so overlapping writes land in the order they were made. The pool takes the
+ * buffer back afterwards.
+ */
 void writebehind_submit(FileWriter *writer, char *buffer, Py_ssize_t length, long long offset);
+
+/* Wait until no queued write to this writer overlaps [begin, end), before writing there directly */
+void writebehind_wait_overlapping(FileWriter *writer, long long begin, long long end);
 
 /* Wait until every write submitted for this writer has completed */
 void writebehind_drain(FileWriter *writer);

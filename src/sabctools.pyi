@@ -472,7 +472,8 @@ class Decoder:
         instead of being collected into a bytearray, and the response's `data` is None.
         uu-encoded articles carry no offsets, so they ignore the sink and fill `data` as
         usual. A failed write sets `sink_failed` and `sink_error`; the response is still
-        read to its end.
+        read to its end. Writes to the sink that overlap land in the order they were made,
+        so a body fetched again lands over the first.
 
         Both paths keep the same bytes: nothing past the end of the declared range or past
         `max_end`. `data`, `bytes_decoded` and `block_crcs` describe only what was kept,
@@ -538,7 +539,8 @@ class FileWriter:
         """Write all of data at an absolute offset, returning the bytes written.
 
         Short writes are retried internally, so the return value always equals
-        len(data) unless an error was raised.
+        len(data) unless an error was raised. Waits for queued write-behind writes to
+        this file that overlap it, so it lands after them.
         """
 
     def preallocate(self, length: int) -> None:
@@ -546,6 +548,7 @@ class FileWriter:
 
         Raises SparseUnsupported on Windows if the filesystem cannot, changing nothing.
         Elsewhere the length is set whether or not the filesystem keeps the holes.
+        Waits for queued write-behind writes to this file first.
         """
 
     def flush(self) -> None:

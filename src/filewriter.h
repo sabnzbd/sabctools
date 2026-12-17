@@ -90,6 +90,8 @@ typedef struct {
     // and a write-behind write failed since the last flush(), failed_ranges() or close()
     bool pool_held;
     bool failure_unreported;
+    // Guarded by the write-behind pool lock: the [begin, end) of every queued or running write-behind write
+    std::vector<std::pair<long long, long long>> queued;
 } FileWriter;
 
 bool filewriter_init(PyObject *);

@@ -104,6 +104,13 @@ char *return_buffer_locked(char *buffer) {
     return nullptr;
 }
 
+bool overlaps_queued(FileWriter *writer, long long begin, long long end) {
+    for (const auto &range : writer->queued) {
+        if (range.first < end && begin < range.second) return true;
+    }
+    return false;
+}
+
 void writer_thread() {
     for (;;) {
         Job job;
@@ -133,6 +140,11 @@ void writer_thread() {
         {
             std::lock_guard<std::mutex> guard(pool_lock);
             discard = return_buffer_locked(job.buffer);
+            auto &queued = job.writer->queued;
+            const std::pair<long long, long long> range(job.offset, job.offset + job.length);
+            auto landed = std::find(queued.begin(), queued.end(), range);
+            *landed = queued.back();
+            queued.pop_back();
             if (failed) job.writer->failure_unreported = true;
             if (job.writer->pending.fetch_sub(1, std::memory_order_release) == 1 && job.writer->pool_held &&
                 !job.writer->failure_unreported) {
@@ -211,11 +223,20 @@ PyObject *writebehind_trim(PyObject *Py_UNUSED(module), PyObject *Py_UNUSED(igno
 
 void writebehind_submit(FileWriter *writer, char *buffer, Py_ssize_t length, long long offset) {
     writer->pending.fetch_add(1, std::memory_order_relaxed);
+    const long long end = offset + length;
     {
-        std::lock_guard<std::mutex> guard(pool_lock);
+        std::unique_lock<std::mutex> guard(pool_lock);
+        job_done.wait(guard, [writer, offset, end] { return !overlaps_queued(writer, offset, end); });
+        writer->queued.emplace_back(offset, end);
         jobs.push_back(Job{writer, buffer, length, offset});
     }
     job_ready.notify_one();
+}
+
+void writebehind_wait_overlapping(FileWriter *writer, long long begin, long long end) {
+    if (writer->pending.load(std::memory_order_acquire) == 0) return;
+    std::unique_lock<std::mutex> guard(pool_lock);
+    job_done.wait(guard, [writer, begin, end] { return !overlaps_queued(writer, begin, end); });
 }
 
 void writebehind_drain(FileWriter *writer) {
