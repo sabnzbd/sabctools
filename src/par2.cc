@@ -98,9 +98,7 @@ struct Par2RepairerObject;
 /* Relays par2's progress and per-file results to the Python callbacks. */
 class SabObserver final : public par2::Par2Observer {
 public:
-    SabObserver() : owner(NULL) {}
-
-    void SetOwner(Par2RepairerObject* o) { owner = o; }
+    explicit SabObserver(Par2RepairerObject* owner) : owner(owner) {}
 
     void OnFile(par2::Phase phase, const std::string& filename) override;
     void OnProgress(par2::Phase phase, par2::u32 permille) override;
@@ -149,25 +147,22 @@ typedef struct Par2RepairerObject {
 } Par2RepairerObject;
 
 /*
- * Invoke the user's progress callback. Called from par2's worker threads as well
- * as the calling thread, so the GIL has to be taken explicitly.
+ * Invoke one of the user's callbacks, call making the Python call. Called from par2's
+ * worker threads as well as the calling thread, so the GIL has to be taken explicitly.
  *
  * par2 holds a lock across some of these calls, so the callback must stay short
  * and must not re-enter the verifier. An exception raised by the callback is
  * printed as unraisable rather than propagated through par2's C++ frames.
  */
-static void call_progress(Par2RepairerObject* self, const char* stage,
-                          const std::string& filename, int progress) {
-    if (!self)
-        return;
-
+template <typename Call>
+static void run_callback(Par2RepairerObject* self, PyObject* Par2RepairerObject::*slot, Call call) {
     PyGILState_STATE gstate = PyGILState_Ensure();
 
     /* Read with the GIL held, and kept alive for the call */
-    PyObject* callback = self->progress_callback;
+    PyObject* callback = self->*slot;
     if (callback) {
         Py_INCREF(callback);
-        PyObject* result = PyObject_CallFunction(callback, "sNi", stage, name_to_python(filename), progress);
+        PyObject* result = call(callback);
         if (result == NULL) {
             PyErr_WriteUnraisable(callback);
         } else {
@@ -177,6 +172,13 @@ static void call_progress(Par2RepairerObject* self, const char* stage,
     }
 
     PyGILState_Release(gstate);
+}
+
+static void call_progress(Par2RepairerObject* self, const char* stage,
+                          const std::string& filename, int progress) {
+    run_callback(self, &Par2RepairerObject::progress_callback, [&](PyObject* callback) {
+        return PyObject_CallFunction(callback, "sNi", stage, name_to_python(filename), progress);
+    });
 }
 
 /* par2 says which step a count belongs to; the caller is told in its own terms. */
@@ -194,15 +196,12 @@ static const char* stage_of(par2::Phase phase) {
 }
 
 void SabObserver::OnFile(par2::Phase phase, const std::string& filename) {
-    if (!owner || phase == par2::phWriting)
+    if (phase == par2::phWriting)
         return;
     call_progress(owner, stage_of(phase), filename, 0);
 }
 
 void SabObserver::OnProgress(par2::Phase phase, par2::u32 permille) {
-    if (!owner)
-        return;
-
     /* A step, or another run of the same step, starts the thinning below again. */
     const char* stage = stage_of(phase);
     if (stage != owner->stage || (long)permille <= owner->last_permille) {
@@ -226,7 +225,7 @@ void SabObserver::OnProgress(par2::Phase phase, par2::u32 permille) {
  * The files a repair wrote are not reported.
  */
 void SabObserver::OnFileDone(par2::Phase phase, const par2::Par2FileResult& file) {
-    if (owner && phase == par2::phWriting && file.inplace) {
+    if (phase == par2::phWriting && file.inplace) {
         PyGILState_STATE gstate = PyGILState_Ensure();
         PyObject* name = name_to_python(file.filename);
         if (name == NULL || owner->in_place_files == NULL || PyList_Append(owner->in_place_files, name) < 0)
@@ -235,49 +234,24 @@ void SabObserver::OnFileDone(par2::Phase phase, const par2::Par2FileResult& file
         PyGILState_Release(gstate);
     }
 
-    if (!owner || phase == par2::phWriting)
+    if (phase == par2::phWriting)
         return;
 
     const unsigned int found = phase == par2::phLoading ? 0 : (unsigned int)file.blocksfound;
 
-    PyGILState_STATE gstate = PyGILState_Ensure();
-    PyObject* callback = owner->file_done_callback;
-    if (callback) {
-        Py_INCREF(callback);
-        PyObject* result = PyObject_CallFunction(callback, "NII", name_to_python(file.filename), found,
-                                                 (unsigned int)file.blocksneeded);
-        if (result == NULL) {
-            PyErr_WriteUnraisable(callback);
-        } else {
-            Py_DECREF(result);
-        }
-        Py_DECREF(callback);
-    }
-    PyGILState_Release(gstate);
+    run_callback(owner, &Par2RepairerObject::file_done_callback, [&](PyObject* callback) {
+        return PyObject_CallFunction(callback, "NII", name_to_python(file.filename), found,
+                                     (unsigned int)file.blocksneeded);
+    });
 }
 
-/*
- * Relay one (code, message, filename) report to the callback in slot. Called from the
- * thread that found the thing, under the same rules as call_progress.
- */
-static void call_report(PyObject* const* slot, PyObject* type, int code,
-                        const std::string& message, const std::string& filename) {
-    PyGILState_STATE gstate = PyGILState_Ensure();
-
-    PyObject* callback = *slot;
-    if (callback) {
-        Py_INCREF(callback);
-        PyObject* result = PyObject_CallFunction(callback, "NNN", enum_value(type, code),
-                                                 message_to_python(message), name_to_python(filename));
-        if (result == NULL) {
-            PyErr_WriteUnraisable(callback);
-        } else {
-            Py_DECREF(result);
-        }
-        Py_DECREF(callback);
-    }
-
-    PyGILState_Release(gstate);
+/* Relay one (code, message, filename) report to the callback in slot */
+static void call_report(Par2RepairerObject* self, PyObject* Par2RepairerObject::*slot, PyObject* type,
+                        int code, const std::string& message, const std::string& filename) {
+    run_callback(self, slot, [&](PyObject* callback) {
+        return PyObject_CallFunction(callback, "NNN", enum_value(type, code), message_to_python(message),
+                                     name_to_python(filename));
+    });
 }
 
 /*
@@ -286,9 +260,7 @@ static void call_report(PyObject* const* slot, PyObject* type, int code,
  * went wrong on the way, and the Par2Result says whether it mattered.
  */
 void SabObserver::OnError(const par2::Par2Error& error) {
-    if (!owner)
-        return;
-    call_report(&owner->error_callback, Par2ErrorCodeType, (int)error.code, error.message,
+    call_report(owner, &Par2RepairerObject::error_callback, Par2ErrorCodeType, (int)error.code, error.message,
                 error.filename);
 }
 
@@ -297,9 +269,7 @@ void SabObserver::OnError(const par2::Par2Error& error) {
  * this system will not take as it stands.
  */
 void SabObserver::OnWarning(const par2::Par2Warning& warning) {
-    if (!owner)
-        return;
-    call_report(&owner->warning_callback, Par2WarningCodeType, (int)warning.code, warning.message,
+    call_report(owner, &Par2RepairerObject::warning_callback, Par2WarningCodeType, (int)warning.code, warning.message,
                 warning.filename);
 }
 
@@ -489,8 +459,7 @@ static int Par2Repairer_init(Par2RepairerObject* self, PyObject* args, PyObject*
     self->verifier->SetDataSkipping(self->skip_data, (par2::u64)self->skip_leaway);
     self->verifier->SetInPlaceRepair(in_place_repair != 0);
 
-    self->observer = new SabObserver();
-    self->observer->SetOwner(self);
+    self->observer = new SabObserver(self);
     self->verifier->SetObserver(self->observer);
     return 0;
 }
