@@ -158,6 +158,17 @@ def test_nntp_not_multiline(code: int):
     assert response.status_code == code
 
 
+def test_no_status_line():
+    line = b".\r\n"
+    decoder = sabctools.Decoder(len(line))
+    n = BytesIO(line).readinto(decoder)
+    decoder.process(n)
+    response = next(decoder, None)
+    assert response
+    assert response.status_code == 0
+    assert response.message is None
+
+
 def test_head():
     data_plain = read_plain_yenc_file("test_head.yenc")
     input = BytesIO(data_plain)
