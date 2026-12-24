@@ -70,21 +70,30 @@ ignore = [
 ]
 
 [tool.cibuildwheel]
-build = "cp311-*"
+# Only cp311 is built: its abi3 wheel is reused, and tested, for every later version
+build = "cp311-* cp312-* cp313-* cp314-* cp315-*"
 skip = "*i686* *t-*"
-test-skip = "*"
+test-groups = ["test"]
+# From the project folder, as the tests use paths relative to it
+test-command = "cd {project} && pytest"
 
 [tool.cibuildwheel.linux]
 archs = ["native"]
+# The tests run in a container, and tests/test_kernels.py is stricter on GitHub's runners
+environment-pass = ["GITHUB_ACTIONS"]
 
 [tool.cibuildwheel.macos]
 archs = ["universal2"]
 environment = { MACOSX_DEPLOYMENT_TARGET = "10.15" }
+# Test natively only, not a second time under Rosetta
+test-skip = "*-macosx_universal2:x86_64"
 
 [tool.cibuildwheel.windows]
 archs = ["native"]
 # Skip wheel repair: SABnzbd already bundles the required runtime DLLs
 repair-wheel-command = ""
+# The temporary folder can be on another drive
+test-command = "cd /d {project} && pytest"
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"
