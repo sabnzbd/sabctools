@@ -51,6 +51,13 @@ typedef int FileHandle;
 #define SABCTOOLS_INVALID_HANDLE (-1)
 #endif
 
+/* Why a call on a file failed: it was closed, or the errno or Windows error code. False for no failure. */
+struct FileFailure {
+    bool closed = false;
+    unsigned long code = 0;
+    explicit operator bool() const { return closed || code; }
+};
+
 /*
  * A file opened for positional writing.
  *
@@ -104,16 +111,16 @@ extern PyTypeObject *FileWriterType;
  * Write a whole buffer at an absolute offset, without touching the Python API.
  *
  * Safe to call with the GIL released, which is the point: the decoder writes from
- * inside its own GIL-free section. Failure is reported through the out-parameters and
- * raised by the caller once the GIL is back.
- *
- * ``error_code`` receives errno on POSIX and the Windows error code on Windows.
+ * inside its own GIL-free section. The caller raises a failure once the GIL is back.
  */
-Py_ssize_t filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssize_t length, long long offset,
-                                bool *was_closed, unsigned long *error_code);
+FileFailure filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssize_t length, long long offset);
 
-/* Raise the error reported by filewriter_write_raw. Requires the GIL. */
-void filewriter_raise(FileWriter *writer, bool was_closed, unsigned long error_code);
+/* Raise a failure, with closed_message if the file was closed. Requires the GIL. */
+void filewriter_raise(FileWriter *writer, const FileFailure &failure,
+                      const char *closed_message = "write on closed FileWriter");
+
+/* Waits for a close() in progress, so callers release the GIL around it */
+bool filewriter_is_closed(FileWriter *writer);
 
 /* Take a reference to writer for a stream into it, or do nothing for NULL */
 void filewriter_stream_begin(PyObject *writer);

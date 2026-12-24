@@ -682,16 +682,6 @@ static bool Decoder_ensure_staging(Decoder *owner) {
 }
 
 /*
- * A failed sink write, recorded without the GIL and turned into sink_error once the
- * GIL is back. Only the first failure of a response is kept.
- */
-struct SinkFailure {
-    bool failed = false;
-    bool was_closed = false;
-    unsigned long error_code = 0;
-};
-
-/*
  * Hand the staged bytes to the sink and start the buffer over. Called with the GIL
  * released: nothing here touches the Python API. sink_offset carries the absolute
  * position across fills, so a body larger than the staging buffer is written in pieces
@@ -699,9 +689,9 @@ struct SinkFailure {
  *
  * A failed write is not an error for the connection: the response is consumed to its
  * end with the body discarded and reported as sink_failed, so the connection's byte
- * stream stays in step.
+ * stream stays in step. failure is set once at most, for sink_error once the GIL is back.
  */
-static void NNTPResponse_flush_sink_nogil(Decoder *owner, NNTPResponse *instance, SinkFailure &failure) {
+static void NNTPResponse_flush_sink_nogil(Decoder *owner, NNTPResponse *instance, FileFailure &failure) {
     if (instance->sink_failed || instance->unplaced || owner->staging_used == 0) {
         owner->staging_used = 0;
         return;
@@ -712,46 +702,32 @@ static void NNTPResponse_flush_sink_nogil(Decoder *owner, NNTPResponse *instance
     owner->staging_used = 0;
 
     FileWriter *writer = reinterpret_cast<FileWriter *>(instance->sink);
-    bool was_closed = false;
-    unsigned long error_code = 0;
-    Py_ssize_t written = 0;
     if (owner->staging_pooled) {
-        error_code = writer->async_error.load(std::memory_order_relaxed);
-        was_closed = writer->async_closed.load(std::memory_order_relaxed);
-        if (!was_closed && !error_code) {
-            std::shared_lock<std::shared_mutex> guard(writer->lock);
-            was_closed = writer->handle == SABCTOOLS_INVALID_HANDLE;
-        }
-        if (!was_closed && !error_code) {
-            written = length;
-            writebehind_submit(writer, owner->staging, written, static_cast<long long>(instance->sink_offset));
+        failure.code = writer->async_error.load(std::memory_order_relaxed);
+        failure.closed = writer->async_closed.load(std::memory_order_relaxed) ||
+                         (!failure.code && filewriter_is_closed(writer));
+        if (!failure) {
+            writebehind_submit(writer, owner->staging, length, instance->sink_offset);
             owner->staging = nullptr;
             owner->staging_size = 0;
             owner->staging_pooled = false;
         }
     } else {
-        writebehind_wait_overlapping(writer, static_cast<long long>(instance->sink_offset),
-                                     static_cast<long long>(instance->sink_offset) + length);
-        written = filewriter_write_raw(writer, owner->staging, length,
-                                       static_cast<long long>(instance->sink_offset), &was_closed, &error_code);
+        writebehind_wait_overlapping(writer, instance->sink_offset, instance->sink_offset + length);
+        failure = filewriter_write_raw(writer, owner->staging, length, instance->sink_offset);
     }
 
-    if (was_closed || error_code) {
+    if (failure) {
         instance->sink_failed = true;
-        if (!failure.failed) {
-            failure.failed = true;
-            failure.was_closed = was_closed;
-            failure.error_code = error_code;
-        }
         return;
     }
-    instance->sink_offset += written;
+    instance->sink_offset += length;
 }
 
 /* Build the held sink_error for a write that failed without the GIL. Requires the GIL. */
-static void NNTPResponse_raise_sink_failure(NNTPResponse *instance, const SinkFailure &failure) {
-    if (!failure.failed || instance->sink_error) return;
-    filewriter_raise(reinterpret_cast<FileWriter *>(instance->sink), failure.was_closed, failure.error_code);
+static void NNTPResponse_raise_sink_failure(NNTPResponse *instance, const FileFailure &failure) {
+    if (!failure || instance->sink_error) return;
+    filewriter_raise(reinterpret_cast<FileWriter *>(instance->sink), failure);
 #if PY_VERSION_HEX >= SABCTOOLS_PY_HEX(3, 12)
     instance->sink_error = PyErr_GetRaisedException();
 #else
@@ -914,7 +890,7 @@ static void NNTPResponse_end_hash16k(Decoder *owner, NNTPResponse *instance) {
 static bool NNTPResponse_decode_yenc_sink(Decoder *owner, NNTPResponse *instance, const char *buf,
                                           const Py_ssize_t buf_len, Py_ssize_t &read) {
     RapidYencDecoderEnd end = RYDEC_END_NONE;
-    SinkFailure failure;
+    FileFailure failure;
     bool no_buffer = false;
 
     // The GIL is dropped once for all of it - every chunk, flush and write - rather than
