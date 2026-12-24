@@ -62,11 +62,7 @@ typedef struct {
     int socket_type;
     PyObject *owner; /* Python level "owner" passed to servername callback */
     PyObject *server_hostname;
-#if PY_VERSION_HEX >= SABCTOOLS_PY_HEX(3, 15)
-    int got_eof_error;
-#else
-    _PySSLError err; /* last seen error from various sources */
-#endif
+    _PySSLError err; /* last seen error from various sources, only before 3.15 */
 } PySSLSocket;
 
 #ifndef INVALID_SOCKET /* MS defines this */
@@ -117,37 +113,19 @@ static int get_socket(PySSLSocket *obj, PySocketSockObject **out_sock)
         return 0;
     }
 
-#if PY_VERSION_HEX >= SABCTOOLS_PY_HEX(3, 13)
-    PySocketSockObject *sock;
-    int res = PyWeakref_GetRef(obj->Socket, (PyObject **)&sock);
-    if (res < 0) return -1;
-    if (res == 0 || sock->sock_fd == INVALID_SOCKET) {
-        Py_XDECREF(sock);
-        raise_socket_closed("Underlying socket connection gone");
-        return -1;
-    }
-    // sock is a now a NEW reference
-    *out_sock = sock;
-    return res;
-#else
-    PyObject *tmp = PyWeakref_GetObject(obj->Socket);
-    if (!tmp || Py_IsNone(tmp)) {
-        raise_socket_closed("Underlying socket connection gone");
-        return -1;
-    }
+    // Calling a weakref gives a new reference, or None once the socket is gone
+    PyObject *tmp = PyObject_CallNoArgs(obj->Socket);
+    if (!tmp) return -1;
 
     PySocketSockObject *sock = (PySocketSockObject *)tmp;
-    if (sock->sock_fd == INVALID_SOCKET) {
+    if (Py_IsNone(tmp) || sock->sock_fd == INVALID_SOCKET) {
+        Py_DECREF(tmp);
         raise_socket_closed("Underlying socket connection gone");
         return -1;
     }
-
-    // Promote to an owned reference
-    Py_INCREF(sock);
 
     *out_sock = sock;
     return 1;
-#endif
 }
 
 /* Looks up socket.socket's C type and interns the getblocking method name */
@@ -160,7 +138,7 @@ bool socket_init() {
     if (!socket_module) return false;
     SocketType = reinterpret_cast<PyTypeObject *>(PyObject_GetAttrString(socket_module, "socket"));
     Py_DECREF(socket_module);
-    if (!SocketType || !PyType_Check(SocketType)) {
+    if (!SocketType || !PyType_Check((PyObject *)SocketType)) {
         Py_CLEAR(SocketType);
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_TypeError, "_socket.socket is not a type");
         return false;
@@ -190,7 +168,7 @@ void openssl_init() {
     if(!_ssl_module) goto cleanup;
 
     SSLSocketType = reinterpret_cast<PyTypeObject *>(PyObject_GetAttrString(ssl_module, "SSLSocket"));
-    if(!SSLSocketType || !PyType_Check(SSLSocketType)) goto cleanup;
+    if(!SSLSocketType || !PyType_Check((PyObject *)SSLSocketType)) goto cleanup;
 
     SSLWantReadError = PyObject_GetAttrString(_ssl_module, "SSLWantReadError");
     if(!SSLWantReadError) goto cleanup;
@@ -225,7 +203,7 @@ void openssl_init() {
     if (PyObject_HasAttrString(_ssl_module, "__file__")) {
         _ssl_module_path = PyObject_GetAttrString(_ssl_module, "__file__");
         if(!_ssl_module_path) goto cleanup;
-        const char *path = PyUnicode_AsUTF8(_ssl_module_path);
+        const char *path = PyUnicode_AsUTF8AndSize(_ssl_module_path, NULL);
         if(!path) goto cleanup;
         openssl_handle = dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
     }
@@ -269,7 +247,7 @@ cleanup:
 
 /* 0 for a non-blocking socket, else -1 with an exception set */
 int require_nonblocking(PyObject *sock) {
-    PyObject *blocking = PyObject_CallMethodNoArgs(sock, str_getblocking);
+    PyObject *blocking = PyObject_CallMethodObjArgs(sock, str_getblocking, NULL);
     const int is_blocking = blocking ? PyObject_IsTrue(blocking) : -1;
     Py_XDECREF(blocking);
     if (is_blocking > 0) PyErr_SetString(PyExc_ValueError, "Only non-blocking sockets are supported");
@@ -378,9 +356,7 @@ Py_ssize_t unlocked_ssl_read(PyObject *ssl_socket, char *buf, Py_ssize_t len, in
     // After data was read it is not reported now; the next call fails on the connection's own state
     if (err.ssl == SSL_ERROR_SSL || err.ssl == SSL_ERROR_SYSCALL) ERR_clear_error();
     Py_END_ALLOW_THREADS;
-#if PY_VERSION_HEX < SABCTOOLS_PY_HEX(3, 15)
-    self->err = err;
-#endif
+    if (Py_Version < SABCTOOLS_PY_HEX(3, 15)) self->err = err;
 
     Py_ssize_t result = (Py_ssize_t)count;
     *pending = ssl_pending;
@@ -399,7 +375,7 @@ Py_ssize_t unlocked_ssl_read(PyObject *ssl_socket, char *buf, Py_ssize_t len, in
             result = -1;
         }
     }
-    Py_XDECREF(sock);
+    Py_XDECREF((PyObject *)sock);
     Py_DECREF(sslobj);
     return result;
 }
