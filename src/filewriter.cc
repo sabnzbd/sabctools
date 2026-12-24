@@ -52,7 +52,6 @@ static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), P
     FileWriter *self = (FileWriter *)PyType_GenericAlloc(type, 0);
     if (!self) return NULL;
     self->handle = SABCTOOLS_INVALID_HANDLE;
-    self->path = NULL;
     // The mutex is a real C++ object inside a C struct, so it has to be constructed
     // and destroyed by hand
     new (&self->lock) std::shared_mutex();
@@ -63,8 +62,6 @@ static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), P
     new (&self->failed_lock) std::mutex();
     new (&self->failed) std::vector<std::pair<long long, Py_ssize_t>>();
     new (&self->queued) std::vector<std::pair<long long, long long>>();
-    self->pool_held = false;
-    self->failure_unreported = false;
     return (PyObject *)self;
 }
 

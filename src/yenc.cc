@@ -1380,44 +1380,8 @@ static PyObject* NNTPResponse_new(PyTypeObject* type, PyObject* args, PyObject* 
     auto* instance = reinterpret_cast<NNTPResponse *>(PyType_GenericAlloc(type, 0));
     if (!instance) return nullptr;
 
-    instance->data = nullptr;
-    instance->context = nullptr;
-    instance->sink = nullptr;
-    instance->sink_error = nullptr;
-    instance->sink_offset = 0;
-    instance->lines = nullptr;
-    instance->format = nullptr;
-    instance->file_name = nullptr;
-    instance->message = nullptr;
-    instance->bytes_decoded = 0;
-    instance->bytes_read = 0;
-    instance->file_size = 0;
-    instance->part = 0;
-    instance->part_begin = 0;
-    instance->part_end = 0;
-    instance->part_size = 0;
-    instance->end_size = 0;
-    instance->crc = 0;
-    instance->status_code = 0;
     instance->crc_expected = std::nullopt;
     instance->state = RYDEC_STATE_CRLF;
-    instance->eof = false;
-    instance->body = false;
-    instance->has_part = false;
-    instance->has_emptyline = false;
-    instance->has_baddata = false;
-    instance->sink_failed = false;
-    instance->body_started = false;
-    instance->unplaced = false;
-    instance->block_size = 0;
-    instance->max_end = 0;
-    instance->pieces = nullptr;
-    instance->piece_count = 0;
-    instance->piece_capacity = 0;
-    instance->piece_crc = 0;
-    instance->piece_length = 0;
-    instance->pieces_dropped = false;
-    instance->has_md5of16k = false;
 
     return reinterpret_cast<PyObject *>(instance);
 }
@@ -1572,16 +1536,6 @@ static PyObject* Decoder_new(PyTypeObject* type, PyObject* args, PyObject* kwds)
 
     new (&self->deque) std::deque<NNTPResponse*>();
     new (&self->pending) std::deque<PendingRequest>();
-    self->response = nullptr;
-    self->data = nullptr;
-    self->size = 0;
-    self->consumed = 0;
-    self->position = 0;
-    self->staging = nullptr;
-    self->staging_size = 0;
-    self->staging_used = 0;
-    self->staging_pooled = false;
-    self->hashing16k = false;
 
     return reinterpret_cast<PyObject *>(self);
 }

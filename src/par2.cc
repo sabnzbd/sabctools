@@ -320,35 +320,6 @@ static auto without_gil(Call call) -> decltype(call()) {
     return call();
 }
 
-static PyObject* Par2Repairer_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    (void)args;
-    (void)kwds;
-    Par2RepairerObject* self = (Par2RepairerObject*)PyType_GenericAlloc(type, 0);
-    if (self == NULL)
-        return NULL;
-
-    self->verifier = NULL;
-    self->observer = NULL;
-    self->progress_callback = NULL;
-    self->file_done_callback = NULL;
-    self->error_callback = NULL;
-    self->warning_callback = NULL;
-    self->parfile = NULL;
-    self->extrafiles = NULL;
-    self->skip_data = false;
-    self->skip_leaway = 0;
-    self->skip_repaired_verification = true;
-    self->setinfo = NULL;
-    self->in_place_files = NULL;
-    self->loaded = false;
-    self->verified = false;
-    self->cancelled = false;
-    self->stage = STAGE_LOADING;
-    self->last_progress = -1;
-    self->last_permille = -1;
-    return (PyObject*)self;
-}
-
 static int Par2Repairer_traverse(Par2RepairerObject* self, visitproc visit, void* arg) {
     Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->in_place_files);
@@ -1230,7 +1201,7 @@ static PyType_Slot Par2Repairer_slots[] = {
     {Py_tp_methods, Par2Repairer_methods},
     {Py_tp_getset, Par2Repairer_getset},
     {Py_tp_init, (void*)Par2Repairer_init},
-    {Py_tp_new, (void*)Par2Repairer_new},
+    {Py_tp_new, (void*)PyType_GenericNew},
     {0, NULL}};
 
 static PyType_Spec Par2Repairer_spec = {
