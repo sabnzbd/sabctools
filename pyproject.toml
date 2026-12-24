@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.10"]
+requires = ["scikit-build-core>=0.11"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -70,6 +70,7 @@ ignore = [
 ]
 
 [tool.cibuildwheel]
+build = "cp311-*"
 skip = "*i686* *t-*"
 test-skip = "*"
 
@@ -78,17 +79,18 @@ archs = ["native"]
 
 [tool.cibuildwheel.macos]
 archs = ["universal2"]
-build = "cp315-*"
+environment = { MACOSX_DEPLOYMENT_TARGET = "10.15" }
 
 [tool.cibuildwheel.windows]
 archs = ["native"]
-build = "cp315-*"
 # Skip wheel repair: SABnzbd already bundles the required runtime DLLs
 repair-wheel-command = ""
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"
-cmake.version = ">=3.16"
+cmake.version = ">=3.26"
+# One wheel per platform, for this Python and every later one
+wheel.py-api = "cp311"
 # Keep the CMake cache between builds, so an incremental rebuild does not
 # reconfigure and recompile the vendored tree from scratch.
 build-dir = "build/{wheel_tag}"
@@ -119,3 +121,8 @@ sdist.include = [
     "extern/rapidyenc/rapidyenc.h",
     "extern/rapidyenc/src/",
 ]
+
+# A wheel built with the headers of a later Python does not work on 3.11
+[[tool.scikit-build.overrides]]
+if.python-version = ">=3.12"
+wheel.py-api = ""
