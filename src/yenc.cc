@@ -490,19 +490,6 @@ static void NNTPResponse_dealloc(NNTPResponse* self)
     Py_DECREF((PyObject*)type);
 }
 
-/*
- * The object handed to Decoder.expect() for the request this response answers.
- *
- * Opaque here: SABnzbd puts its Article in and gets the same object back, which is
- * what lets the pairing live on this side rather than in a parallel Python queue.
- */
-static PyObject* NNTPResponse_get_context(NNTPResponse* self, void* closure)
-{
-    if (!self->context) Py_RETURN_NONE;
-    Py_INCREF(self->context);
-    return self->context;
-}
-
 /**
  * Property getter for the 'data' attribute. Returns the decoded data.
  *
@@ -518,22 +505,6 @@ static PyObject* NNTPResponse_get_data(NNTPResponse* self, void* closure)
     }
     Py_INCREF(self->data);
     return self->data;
-}
-
-/**
- * Property getter for the 'file_name' attribute. Returns the filename from yEnc headers.
- * 
- * @param self The NNTPResponse instance
- * @param closure Unused closure parameter
- * @return Unicode string with filename, or None if not found
- */
-static PyObject* NNTPResponse_get_file_name(NNTPResponse* self, void *closure)
-{
-    if (self->file_name == NULL) {
-        Py_RETURN_NONE;
-    }
-    Py_INCREF(self->file_name);
-    return self->file_name;
 }
 
 /**
@@ -610,41 +581,6 @@ static PyObject* NNTPResponse_get_crc_expected(NNTPResponse* self, void *closure
         Py_RETURN_NONE;
     }
     return PyLong_FromUnsignedLong(self->crc_expected.value());
-}
-
-/**
- * Property getter for the 'lines' attribute. Returns NNTP/header lines captured
- * before the encoding format was determined.
- *
- * @param self The NNTPResponse instance
- * @param closure Unused closure parameter
- * @return List of Unicode strings, without \r\n at the end
- */
-static PyObject* NNTPResponse_get_lines(NNTPResponse* self, void *closure)
-{
-    if (self->lines == NULL) {
-        Py_RETURN_NONE;
-    }
-    Py_INCREF(self->lines);
-    return self->lines;
-}
-
-/**
- * Property getter for the 'format' attribute. Indicates which encoding format
- * was detected for this NNTP response.
- *
- * @param self The NNTPResponse instance
- * @param closure Unused closure parameter
- * @return EncodingFormat IntEnum value for the detected format, or None if
- *         the format has not yet been determined
- */
-static PyObject* NNTPResponse_get_format(NNTPResponse* self, void *closure)
-{
-    if (self->format == NULL) {
-        Py_RETURN_NONE;
-    }
-    Py_INCREF(self->format);
-    return self->format;
 }
 
 /*
@@ -1504,7 +1440,11 @@ static PyObject* NNTPResponse_repr(NNTPResponse* self)
 
 static PyMemberDef NNTPResponse_members[] = {
     {"status_code", T_INT, offsetof(NNTPResponse, status_code), READONLY, ""},
+    {"context", T_OBJECT, offsetof(NNTPResponse, context), READONLY, ""},
     {"message", T_OBJECT_EX, offsetof(NNTPResponse, message), READONLY, ""},
+    {"lines", T_OBJECT, offsetof(NNTPResponse, lines), READONLY, ""},
+    {"format", T_OBJECT, offsetof(NNTPResponse, format), READONLY, ""},
+    {"file_name", T_OBJECT, offsetof(NNTPResponse, file_name), READONLY, ""},
     {"file_size", T_LONGLONG, offsetof(NNTPResponse, file_size), READONLY, ""},
     {"part_begin", T_LONGLONG, offsetof(NNTPResponse, part_begin), READONLY, ""},
     {"block_size", T_LONGLONG, offsetof(NNTPResponse, block_size), READONLY,
@@ -1524,14 +1464,10 @@ static PyMemberDef NNTPResponse_members[] = {
 
 static PyGetSetDef NNTPResponse_gets_sets[] = {
     {"data", (getter)NNTPResponse_get_data, NULL, NULL, NULL},
-    {"context", (getter)NNTPResponse_get_context, NULL, NULL, NULL},
-    {"file_name", (getter)NNTPResponse_get_file_name, NULL, NULL, NULL},
-    {"lines", (getter)NNTPResponse_get_lines, NULL, NULL, NULL},
     {"crc", (getter)NNTPResponse_get_crc, NULL, NULL, NULL},
     {"block_crcs", (getter)NNTPResponse_get_block_crcs, NULL, NULL, NULL},
     {"crc_expected", (getter)NNTPResponse_get_crc_expected, NULL, NULL, NULL},
     {"md5of16k", (getter)NNTPResponse_get_md5of16k, NULL, NULL, NULL},
-    {"format", (getter)NNTPResponse_get_format, NULL, NULL, NULL},
     {nullptr, nullptr, nullptr, nullptr, nullptr}
 };
 
