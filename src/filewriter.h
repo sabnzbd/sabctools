@@ -87,11 +87,10 @@ typedef struct {
     std::atomic<long> pending;
     // Decoder requests and responses streaming into this file
     std::atomic<long> streams;
-    // First failure of a write-behind write, refusing later ones for the life of the writer
-    std::atomic<unsigned long> async_error;
-    std::atomic<bool> async_closed;
-    // Offset and length of every write-behind write that failed
+    // First failure of a write-behind write, refusing later ones for the life of the writer,
+    // and the offset and length of every one that failed
     std::mutex failed_lock;
+    FileFailure failure;
     std::vector<std::pair<long long, Py_ssize_t>> failed;
     // Guarded by the write-behind pool lock: the pool holds a reference to this writer,
     // and a write-behind write failed since the last flush(), failed_ranges() or close()

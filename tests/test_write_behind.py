@@ -366,6 +366,24 @@ class TestErrors:
             assert any(start <= max(begin, limit) and begin + size <= start + length for start, length in ranges)
         writer.close()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs RLIMIT_FSIZE")
+    def test_a_failed_writer_refuses_later_streams(self, tmp_path):
+        limit = 100_000
+        writer = sabctools.FileWriter(str(tmp_path / "refusing.bin"))
+        decoder = sabctools.Decoder(STAGING)
+        decoder.expect("failed", writer)
+        with file_size_limit(limit):
+            feed(decoder, build_article(os.urandom(1000), begin=limit, total=limit + 1000))
+            with pytest.raises(OSError):
+                writer.flush()
+
+        decoder.expect("refused", writer)
+        response = feed(decoder, build_article(os.urandom(1000)))[0]
+        assert response.sink_failed
+        assert response.sink_error.errno == errno.EFBIG
+        assert writer.failed_ranges() == [(limit, 1000)]
+        writer.close()
+
 
 class TestLifetime:
     def test_a_dropped_writer_is_released_once_its_writes_land(self, tmp_path):

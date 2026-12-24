@@ -57,8 +57,6 @@ static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), P
     new (&self->lock) std::shared_mutex();
     new (&self->pending) std::atomic<long>(0);
     new (&self->streams) std::atomic<long>(0);
-    new (&self->async_error) std::atomic<unsigned long>(0);
-    new (&self->async_closed) std::atomic<bool>(false);
     new (&self->failed_lock) std::mutex();
     new (&self->failed) std::vector<std::pair<long long, Py_ssize_t>>();
     new (&self->queued) std::vector<std::pair<long long, long long>>();
@@ -398,9 +396,9 @@ static PyObject *FileWriter_flush(FileWriter *self, PyObject *Py_UNUSED(ignored)
     writebehind_disown(self);
     writebehind_reap();
 
-    FileFailure failure;
-    failure.code = self->async_error.load(std::memory_order_relaxed);
-    failure.closed = !failure.code && self->async_closed.load(std::memory_order_relaxed);
+    std::unique_lock<std::mutex> guard(self->failed_lock);
+    const FileFailure failure = self->failure;
+    guard.unlock();
     if (failure) {
         filewriter_raise(self, failure);
         return NULL;
