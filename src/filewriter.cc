@@ -93,31 +93,6 @@ static FileHandle open_native(const NativePath &path, bool create, unsigned long
     return handle;
 }
 
-/*
- * The path as it stays valid when the working directory changes. Returns a new reference,
- * or NULL with an exception set.
- *
- * Joined rather than os.path.abspath(): normalising changes which file a path with ".."
- * after a symlink names, and an absolute path has to work without a working directory.
- */
-static PyObject *absolute_path(PyObject *path) {
-    PyObject *result = NULL;
-    PyObject *directory = NULL;
-    PyObject *os = PyImport_ImportModule("os");
-    PyObject *os_path = os ? PyObject_GetAttrString(os, "path") : NULL;
-    PyObject *is_absolute = os_path ? PyObject_CallMethod(os_path, "isabs", "O", path) : NULL;
-    if (is_absolute == Py_True) {
-        result = Py_NewRef(path);
-    } else if (is_absolute && (directory = PyObject_CallMethod(os, "getcwd", NULL))) {
-        result = PyObject_CallMethod(os_path, "join", "OO", directory, path);
-    }
-    Py_XDECREF(directory);
-    Py_XDECREF(is_absolute);
-    Py_XDECREF(os_path);
-    Py_XDECREF(os);
-    return result;
-}
-
 static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwargs)) {
     FileWriter *self = (FileWriter *)PyType_GenericAlloc(type, 0);
     if (!self) return NULL;
@@ -299,13 +274,11 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
     PyObject *fspath = NULL;
     if (!PyUnicode_FSDecoder(path_obj, &fspath)) return -1;
 
-    PyObject *absolute = absolute_path(fspath);
 #if defined(_WIN32) || defined(__CYGWIN__)
-    wchar_t *encoded = absolute ? PyUnicode_AsWideCharString(absolute, NULL) : NULL;
+    wchar_t *encoded = PyUnicode_AsWideCharString(fspath, NULL);
 #else
-    PyObject *encoded = absolute ? PyUnicode_EncodeFSDefault(absolute) : NULL;
+    PyObject *encoded = PyUnicode_EncodeFSDefault(fspath);
 #endif
-    Py_XDECREF(absolute);
     if (!encoded) {
         Py_DECREF(fspath);
         return -1;

@@ -575,6 +575,10 @@ class FileWriter:
 
     An idle file can be closed to stay within set_max_open_files(). The next use reopens
     it, raising FileNotFoundError when it was deleted or renamed rather than creating it.
+
+    The path must keep naming the same file until close(): do not rename, move or replace
+    it, and do not change the working directory if the path is relative. Otherwise a write
+    can fail, or end up in whatever file has that path by then.
     """
 
     def __init__(self, path: str | bytes | PathLike) -> None:

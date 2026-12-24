@@ -81,7 +81,7 @@ typedef struct {
     // Invalid while closed, by close() or for being idle
     FileHandle handle;
     PyObject *path;
-    // Absolute, to reopen the file without the GIL
+    // To reopen the file without the GIL
     NativePath native_path;
     // Guards handle and native_path against changes, not the writes against each other
     std::shared_mutex lock;

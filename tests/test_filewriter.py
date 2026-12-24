@@ -444,18 +444,6 @@ class TestIdleFiles:
         small.close()
         busy.close()
 
-    def test_a_relative_path_survives_a_change_of_directory(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        writer = sabctools.FileWriter("relative.bin")
-        sabctools.set_max_open_files(1)
-        other = sabctools.FileWriter(tmp_path / "other.bin")
-        (tmp_path / "elsewhere").mkdir()
-        monkeypatch.chdir(tmp_path / "elsewhere")
-        writer.write(b"moved", 0)
-        writer.close()
-        other.close()
-        assert (tmp_path / "relative.bin").read_bytes() == b"moved"
-
     def test_writes_while_files_are_closed_and_reopened(self, tmp_path):
         """More threads than files allowed open, so handles are closed and reopened all the time"""
         sabctools.set_max_open_files(1)
