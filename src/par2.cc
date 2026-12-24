@@ -983,80 +983,28 @@ static PyMethodDef Par2Repairer_methods[] = {
 
 /* ------------------------------------------------------------------------- */
 
-static bool set_info(Par2RepairerObject* self, par2::Par2SetInfo* info) {
-    if (self->setinfo == NULL)
-        return false;
-    *info = *self->setinfo;
-    return true;
-}
-
 static bool verify_result(Par2RepairerObject* self, par2::Par2VerifyResult* result) {
     return self->verifier != NULL &&
            without_gil([&] { return self->verifier->GetVerifyResult(result); });
 }
 
-static PyObject* get_missing_block_count(Par2RepairerObject* self, void*) {
+/* A number of the set, 0 before load() */
+template <auto Field>
+static PyObject* get_set_number(Par2RepairerObject* self, void*) {
+    return PyLong_FromUnsignedLongLong(self->setinfo ? self->setinfo->*Field : 0);
+}
+
+/* A number of the last verify, 0 before one has run */
+template <auto Field>
+static PyObject* get_verify_number(Par2RepairerObject* self, void*) {
     par2::Par2VerifyResult result;
-    return PyLong_FromUnsignedLong(verify_result(self, &result) ? result.missingblockcount : 0);
-}
-
-static PyObject* get_available_block_count(Par2RepairerObject* self, void*) {
-    par2::Par2VerifyResult result;
-    return PyLong_FromUnsignedLong(verify_result(self, &result) ? result.availableblockcount : 0);
-}
-
-static PyObject* get_source_block_count(Par2RepairerObject* self, void*) {
-    par2::Par2SetInfo info;
-    return PyLong_FromUnsignedLong(set_info(self, &info) ? info.datablockcount : 0);
-}
-
-/* From the set rather than the verify result, which is empty until a scan has run.
-   The two agree once one has. */
-static PyObject* get_recovery_block_count(Par2RepairerObject* self, void*) {
-    par2::Par2SetInfo info;
-    return PyLong_FromUnsignedLong(set_info(self, &info) ? info.recoveryblockcount : 0);
-}
-
-static PyObject* get_recoverable_file_count(Par2RepairerObject* self, void*) {
-    par2::Par2SetInfo info;
-    return PyLong_FromUnsignedLong(set_info(self, &info) ? info.recoverablefilecount : 0);
-}
-
-static PyObject* get_complete_file_count(Par2RepairerObject* self, void*) {
-    par2::Par2VerifyResult result;
-    return PyLong_FromUnsignedLong(verify_result(self, &result) ? result.completefilecount : 0);
-}
-
-static PyObject* get_damaged_file_count(Par2RepairerObject* self, void*) {
-    par2::Par2VerifyResult result;
-    return PyLong_FromUnsignedLong(verify_result(self, &result) ? result.damagedfilecount : 0);
-}
-
-static PyObject* get_missing_file_count(Par2RepairerObject* self, void*) {
-    par2::Par2VerifyResult result;
-    return PyLong_FromUnsignedLong(verify_result(self, &result) ? result.missingfilecount : 0);
-}
-
-static PyObject* get_renamed_file_count(Par2RepairerObject* self, void*) {
-    par2::Par2VerifyResult result;
-    return PyLong_FromUnsignedLong(verify_result(self, &result) ? result.renamedfilecount : 0);
-}
-
-static PyObject* get_block_size(Par2RepairerObject* self, void*) {
-    par2::Par2SetInfo info;
-    return PyLong_FromUnsignedLongLong(set_info(self, &info) ? info.blocksize : 0);
-}
-
-static PyObject* get_data_size(Par2RepairerObject* self, void*) {
-    par2::Par2SetInfo info;
-    return PyLong_FromUnsignedLongLong(set_info(self, &info) ? info.datasize : 0);
+    return PyLong_FromUnsignedLong(verify_result(self, &result) ? result.*Field : 0);
 }
 
 static PyObject* get_setid(Par2RepairerObject* self, void*) {
-    par2::Par2SetInfo info;
-    if (!set_info(self, &info))
+    if (self->setinfo == NULL)
         return PyBytes_FromStringAndSize(NULL, 0);
-    return PyBytes_FromStringAndSize((const char*)info.setid.data(), 16);
+    return PyBytes_FromStringAndSize((const char*)self->setinfo->setid.data(), 16);
 }
 
 /*
@@ -1065,10 +1013,9 @@ static PyObject* get_setid(Par2RepairerObject* self, void*) {
  * replaced rather than raised.
  */
 static PyObject* get_creator(Par2RepairerObject* self, void*) {
-    par2::Par2SetInfo info;
-    if (!set_info(self, &info))
+    if (self->setinfo == NULL)
         return PyUnicode_FromString("");
-    return PyUnicode_DecodeUTF8(info.creator.data(), (Py_ssize_t)info.creator.size(), "replace");
+    return message_to_python(self->setinfo->creator);
 }
 
 static PyObject* get_quick_verified_files(Par2RepairerObject* self, void*) {
@@ -1079,11 +1026,6 @@ static PyObject* get_quick_verified_files(Par2RepairerObject* self, void*) {
 
 static PyObject* get_cancelled(Par2RepairerObject* self, void*) {
     return PyBool_FromLong(self->cancelled);
-}
-
-static PyObject* get_recovery_blocks_needed(Par2RepairerObject* self, void*) {
-    par2::Par2VerifyResult result;
-    return PyLong_FromUnsignedLong(verify_result(self, &result) ? result.recoveryblocksneeded : 0);
 }
 
 /* True when there is enough recovery data to rebuild what is missing */
@@ -1276,28 +1218,33 @@ static int set_warning_callback(Par2RepairerObject* self, PyObject* value, void*
 }
 
 static PyGetSetDef Par2Repairer_getset[] = {
-    {"missing_block_count", (getter)get_missing_block_count, NULL,
+    {"missing_block_count", (getter)get_verify_number<&par2::Par2VerifyResult::missingblockcount>, NULL,
      "Blocks that need reconstructing.", NULL},
-    {"recovery_blocks_needed", (getter)get_recovery_blocks_needed, NULL,
+    {"recovery_blocks_needed", (getter)get_verify_number<&par2::Par2VerifyResult::recoveryblocksneeded>, NULL,
      "Recovery blocks a repair needs, which damaged ranges can make fewer than "
      "missing_block_count.", NULL},
-    {"available_block_count", (getter)get_available_block_count, NULL,
+    {"available_block_count", (getter)get_verify_number<&par2::Par2VerifyResult::availableblockcount>, NULL,
      "Undamaged source blocks found.", NULL},
-    {"source_block_count", (getter)get_source_block_count, NULL, "Blocks in the complete set.",
-     NULL},
-    {"recovery_block_count", (getter)get_recovery_block_count, NULL,
+    {"source_block_count", (getter)get_set_number<&par2::Par2SetInfo::datablockcount>, NULL,
+     "Blocks in the complete set.", NULL},
+    /* From the set rather than the verify result, which is empty until a scan has run.
+       The two agree once one has. */
+    {"recovery_block_count", (getter)get_set_number<&par2::Par2SetInfo::recoveryblockcount>, NULL,
      "Recovery blocks loaded from the par2 files.", NULL},
-    {"recoverable_file_count", (getter)get_recoverable_file_count, NULL,
+    {"recoverable_file_count", (getter)get_set_number<&par2::Par2SetInfo::recoverablefilecount>, NULL,
      "Files the set can recover.", NULL},
-    {"complete_file_count", (getter)get_complete_file_count, NULL, "Files verified intact.", NULL},
-    {"damaged_file_count", (getter)get_damaged_file_count, NULL, "Files present but damaged.",
-     NULL},
-    {"missing_file_count", (getter)get_missing_file_count, NULL, "Files not found.", NULL},
-    {"renamed_file_count", (getter)get_renamed_file_count, NULL,
+    {"complete_file_count", (getter)get_verify_number<&par2::Par2VerifyResult::completefilecount>, NULL,
+     "Files verified intact.", NULL},
+    {"damaged_file_count", (getter)get_verify_number<&par2::Par2VerifyResult::damagedfilecount>, NULL,
+     "Files present but damaged.", NULL},
+    {"missing_file_count", (getter)get_verify_number<&par2::Par2VerifyResult::missingfilecount>, NULL,
+     "Files not found.", NULL},
+    {"renamed_file_count", (getter)get_verify_number<&par2::Par2VerifyResult::renamedfilecount>, NULL,
      "Files found under a different name.", NULL},
-    {"block_size", (getter)get_block_size, NULL, "Block size of the set, in bytes.", NULL},
-    {"data_size", (getter)get_data_size, NULL, "Total size of the recoverable files, in bytes.",
-     NULL},
+    {"block_size", (getter)get_set_number<&par2::Par2SetInfo::blocksize>, NULL,
+     "Block size of the set, in bytes.", NULL},
+    {"data_size", (getter)get_set_number<&par2::Par2SetInfo::datasize>, NULL,
+     "Total size of the recoverable files, in bytes.", NULL},
     {"setid", (getter)get_setid, NULL, "The par2 set id, 16 bytes.", NULL},
     {"creator", (getter)get_creator, NULL,
      "The client that created the set, as its creator packet records it. Empty\n"
