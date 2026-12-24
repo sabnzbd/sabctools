@@ -160,12 +160,10 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
 
 static void FileWriter_dealloc(FileWriter *self) {
     if (self->weakreflist) PyObject_ClearWeakRefs((PyObject *)self);
-    if (self->pending.load(std::memory_order_acquire)) {
-        Py_BEGIN_ALLOW_THREADS
-        writebehind_drain(self);
-        Py_END_ALLOW_THREADS
-    }
+    Py_BEGIN_ALLOW_THREADS
+    writebehind_drain(self);
     filewriter_close_handle(self);
+    Py_END_ALLOW_THREADS
     Py_CLEAR(self->path);
     self->lock.~shared_mutex();
     self->failed_lock.~mutex();
