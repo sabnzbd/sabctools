@@ -121,17 +121,14 @@ void writer_thread() {
             jobs.pop_front();
         }
 
-        bool was_closed = false;
-        unsigned long error_code = 0;
-        filewriter_write_raw(job.writer, job.buffer, job.length, job.offset, &was_closed, &error_code);
-        if (was_closed) {
+        const FileFailure failure = filewriter_write_raw(job.writer, job.buffer, job.length, job.offset);
+        if (failure.closed) {
             job.writer->async_closed.store(true, std::memory_order_relaxed);
-        } else if (error_code) {
+        } else if (failure) {
             unsigned long none = 0;
-            job.writer->async_error.compare_exchange_strong(none, error_code, std::memory_order_relaxed);
+            job.writer->async_error.compare_exchange_strong(none, failure.code, std::memory_order_relaxed);
         }
-        bool failed = was_closed || error_code;
-        if (failed) {
+        if (failure) {
             std::lock_guard<std::mutex> guard(job.writer->failed_lock);
             job.writer->failed.emplace_back(job.offset, job.length);
         }
@@ -145,7 +142,7 @@ void writer_thread() {
             auto landed = std::find(queued.begin(), queued.end(), range);
             *landed = queued.back();
             queued.pop_back();
-            if (failed) job.writer->failure_unreported = true;
+            if (failure) job.writer->failure_unreported = true;
             if (job.writer->pending.fetch_sub(1, std::memory_order_release) == 1 && job.writer->pool_held &&
                 !job.writer->failure_unreported) {
                 job.writer->pool_held = false;

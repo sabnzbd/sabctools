@@ -177,22 +177,20 @@ static void FileWriter_dealloc(FileWriter *self) {
  * Write the whole buffer at an absolute offset.
  *
  * The GIL is dropped for the duration, so nothing here may touch the Python API; the
- * buffer is pinned by the caller beforehand and any failure is carried out as an
- * error number and raised once the GIL is back.
+ * buffer is pinned by the caller beforehand and any failure is returned and raised
+ * once the GIL is back.
  */
-Py_ssize_t filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssize_t length, long long offset,
-                                bool *was_closed, unsigned long *error_code) {
+FileFailure filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssize_t length, long long offset) {
     Py_ssize_t written_total = 0;
-    *was_closed = false;
-    *error_code = 0;
+    FileFailure failure;
 
     // Shared: concurrent writes are allowed and are the whole point. Only close()
     // takes this exclusively, so the handle cannot be pulled away mid-write.
     std::shared_lock<std::shared_mutex> guard(writer->lock);
 
     if (writer->handle == SABCTOOLS_INVALID_HANDLE) {
-        *was_closed = true;
-        return 0;
+        failure.closed = true;
+        return failure;
     }
 
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
@@ -214,11 +212,11 @@ Py_ssize_t filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssize
 
         DWORD written = 0;
         if (!WriteFile(writer->handle, buffer + written_total, (DWORD)remaining, &written, &overlapped)) {
-            *error_code = (unsigned long)GetLastError();
+            failure.code = (unsigned long)GetLastError();
             break;
         }
         if (written == 0) {
-            *error_code = (unsigned long)ERROR_DISK_FULL;
+            failure.code = (unsigned long)ERROR_DISK_FULL;
             break;
         }
         written_total += (Py_ssize_t)written;
@@ -227,13 +225,13 @@ Py_ssize_t filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssize
                                  (off_t)(offset + written_total));
         if (written < 0) {
             if (errno == EINTR) continue;
-            *error_code = (unsigned long)errno;
+            failure.code = (unsigned long)errno;
             break;
         }
         if (written == 0) {
             // Not documented to happen for a regular file, but looping on it forever
             // would be worse than reporting a full disk
-            *error_code = (unsigned long)ENOSPC;
+            failure.code = (unsigned long)ENOSPC;
             break;
         }
         written_total += (Py_ssize_t)written;
@@ -251,20 +249,25 @@ Py_ssize_t filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssize
            !filewriter_stats.max_nanos.compare_exchange_weak(worst, elapsed, std::memory_order_relaxed)) {
     }
 
-    return written_total;
+    return failure;
 }
 
-void filewriter_raise(FileWriter *writer, bool was_closed, unsigned long error_code) {
-    if (was_closed) {
-        PyErr_SetString(PyExc_ValueError, "write on closed FileWriter");
+void filewriter_raise(FileWriter *writer, const FileFailure &failure, const char *closed_message) {
+    if (failure.closed) {
+        PyErr_SetString(PyExc_ValueError, closed_message);
         return;
     }
 #if defined(_WIN32) || defined(__CYGWIN__)
-    PyErr_SetExcFromWindowsErrWithFilenameObject(PyExc_OSError, (int)error_code, writer->path);
+    PyErr_SetExcFromWindowsErrWithFilenameObject(PyExc_OSError, (int)failure.code, writer->path);
 #else
-    errno = (int)error_code;
+    errno = (int)failure.code;
     PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, writer->path);
 #endif
+}
+
+bool filewriter_is_closed(FileWriter *writer) {
+    std::shared_lock<std::shared_mutex> guard(writer->lock);
+    return writer->handle == SABCTOOLS_INVALID_HANDLE;
 }
 
 static PyObject *FileWriter_write(FileWriter *self, PyObject *args) {
@@ -280,22 +283,21 @@ static PyObject *FileWriter_write(FileWriter *self, PyObject *args) {
         return NULL;
     }
 
-    Py_ssize_t written_total = 0;
-    bool was_closed = false;
-    unsigned long error_code = 0;
+    const Py_ssize_t length = data.len;
+    FileFailure failure;
 
     Py_BEGIN_ALLOW_THREADS
-    writebehind_wait_overlapping(self, offset, offset + data.len);
-    written_total = filewriter_write_raw(self, (const char *)data.buf, data.len, offset, &was_closed, &error_code);
+    writebehind_wait_overlapping(self, offset, offset + length);
+    failure = filewriter_write_raw(self, (const char *)data.buf, length, offset);
     Py_END_ALLOW_THREADS
 
     PyBuffer_Release(&data);
 
-    if (was_closed || error_code) {
-        filewriter_raise(self, was_closed, error_code);
+    if (failure) {
+        filewriter_raise(self, failure);
         return NULL;
     }
-    return PyLong_FromSsize_t(written_total);
+    return PyLong_FromSsize_t(length);
 }
 
 /*
@@ -316,13 +318,8 @@ static PyObject *FileWriter_preallocate(FileWriter *self, PyObject *arg) {
         return NULL;
     }
 
-    bool was_closed = false;
+    FileFailure failure;
     bool not_sparse = false;
-#if defined(_WIN32) || defined(__CYGWIN__)
-    DWORD error_code = 0;
-#else
-    int error_code = 0;
-#endif
 
     Py_BEGIN_ALLOW_THREADS
     writebehind_drain(self);
@@ -330,7 +327,7 @@ static PyObject *FileWriter_preallocate(FileWriter *self, PyObject *arg) {
         std::shared_lock<std::shared_mutex> guard(self->lock);
 
         if (self->handle == SABCTOOLS_INVALID_HANDLE) {
-            was_closed = true;
+            failure.closed = true;
         } else {
 #if defined(_WIN32) || defined(__CYGWIN__)
             DWORD bytes_returned;
@@ -340,7 +337,7 @@ static PyObject *FileWriter_preallocate(FileWriter *self, PyObject *arg) {
                 FILE_END_OF_FILE_INFO info;
                 info.EndOfFile.QuadPart = length;
                 if (!SetFileInformationByHandle(self->handle, FileEndOfFileInfo, &info, sizeof(info))) {
-                    error_code = GetLastError();
+                    failure.code = (unsigned long)GetLastError();
                 }
             }
 #else
@@ -349,28 +346,19 @@ static PyObject *FileWriter_preallocate(FileWriter *self, PyObject *arg) {
                 result = ftruncate(self->handle, length);
             } while (result < 0 && errno == EINTR);
             if (result < 0) {
-                error_code = errno;
+                failure.code = (unsigned long)errno;
             }
 #endif
         }
     }
     Py_END_ALLOW_THREADS
 
-    if (was_closed) {
-        PyErr_SetString(PyExc_ValueError, "preallocate on closed FileWriter");
-        return NULL;
-    }
     if (not_sparse) {
         PyErr_SetObject(SparseUnsupported, PyUnicode_FromFormat("%S cannot be stored with holes in it", self->path));
         return NULL;
     }
-    if (error_code) {
-#if defined(_WIN32) || defined(__CYGWIN__)
-        PyErr_SetExcFromWindowsErrWithFilenameObject(PyExc_OSError, (int)error_code, self->path);
-#else
-        errno = error_code;
-        PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, self->path);
-#endif
+    if (failure) {
+        filewriter_raise(self, failure, "preallocate on closed FileWriter");
         return NULL;
     }
     Py_RETURN_NONE;
@@ -410,13 +398,11 @@ static PyObject *FileWriter_flush(FileWriter *self, PyObject *Py_UNUSED(ignored)
     writebehind_disown(self);
     writebehind_reap();
 
-    unsigned long error_code = self->async_error.load(std::memory_order_relaxed);
-    if (error_code) {
-        filewriter_raise(self, false, error_code);
-        return NULL;
-    }
-    if (self->async_closed.load(std::memory_order_relaxed)) {
-        filewriter_raise(self, true, 0);
+    FileFailure failure;
+    failure.code = self->async_error.load(std::memory_order_relaxed);
+    failure.closed = !failure.code && self->async_closed.load(std::memory_order_relaxed);
+    if (failure) {
+        filewriter_raise(self, failure);
         return NULL;
     }
     Py_RETURN_NONE;
@@ -485,8 +471,7 @@ static PyObject *FileWriter_exit(FileWriter *self, PyObject *Py_UNUSED(args)) {
  * which is the failure this class owns its descriptor to rule out.
  */
 static PyObject *FileWriter_get_size(FileWriter *self, void *Py_UNUSED(closure)) {
-    bool was_closed = false;
-    unsigned long error_code = 0;
+    FileFailure failure;
     long long size = 0;
 
     Py_BEGIN_ALLOW_THREADS
@@ -494,33 +479,29 @@ static PyObject *FileWriter_get_size(FileWriter *self, void *Py_UNUSED(closure))
         std::shared_lock<std::shared_mutex> guard(self->lock);
 
         if (self->handle == SABCTOOLS_INVALID_HANDLE) {
-            was_closed = true;
+            failure.closed = true;
         } else {
 #if defined(_WIN32) || defined(__CYGWIN__)
             LARGE_INTEGER value;
             if (GetFileSizeEx(self->handle, &value)) {
                 size = (long long)value.QuadPart;
             } else {
-                error_code = (unsigned long)GetLastError();
+                failure.code = (unsigned long)GetLastError();
             }
 #else
             struct stat info{};
             if (fstat(self->handle, &info) == 0) {
                 size = (long long)info.st_size;
             } else {
-                error_code = (unsigned long)errno;
+                failure.code = (unsigned long)errno;
             }
 #endif
         }
     }
     Py_END_ALLOW_THREADS
 
-    if (was_closed) {
-        PyErr_SetString(PyExc_ValueError, "size of closed FileWriter");
-        return NULL;
-    }
-    if (error_code) {
-        filewriter_raise(self, false, error_code);
+    if (failure) {
+        filewriter_raise(self, failure, "size of closed FileWriter");
         return NULL;
     }
     return PyLong_FromLongLong(size);
@@ -529,10 +510,7 @@ static PyObject *FileWriter_get_size(FileWriter *self, void *Py_UNUSED(closure))
 static PyObject *FileWriter_get_closed(FileWriter *self, void *Py_UNUSED(closure)) {
     bool closed;
     Py_BEGIN_ALLOW_THREADS
-    {
-        std::shared_lock<std::shared_mutex> guard(self->lock);
-        closed = self->handle == SABCTOOLS_INVALID_HANDLE;
-    }
+    closed = filewriter_is_closed(self);
     Py_END_ALLOW_THREADS
     return PyBool_FromLong(closed);
 }
@@ -577,10 +555,7 @@ PyObject *filewriter_write_stats(PyObject *Py_UNUSED(module), PyObject *args, Py
 static PyObject *FileWriter_repr(FileWriter *self) {
     bool closed;
     Py_BEGIN_ALLOW_THREADS
-    {
-        std::shared_lock<std::shared_mutex> guard(self->lock);
-        closed = self->handle == SABCTOOLS_INVALID_HANDLE;
-    }
+    closed = filewriter_is_closed(self);
     Py_END_ALLOW_THREADS
     return PyUnicode_FromFormat("<sabctools.FileWriter path=%R closed=%s>", self->path ? self->path : Py_None,
                                 closed ? "True" : "False");
