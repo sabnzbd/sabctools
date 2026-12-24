@@ -123,7 +123,7 @@ PyObject* rarfile_rar3_loop(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    char *cnt_ptr = PyByteArray_AS_STRING(cnt);
+    char *cnt_ptr = PyByteArray_AsString(cnt);
     unsigned char iv = 0;
     PyObject *result;
     PyObject *d;
@@ -144,7 +144,7 @@ PyObject* rarfile_rar3_loop(PyObject *self, PyObject *args)
         goto error;
 
     for (unsigned int j = 0; j < 0x4000; ++j) {
-        result = PyObject_CallOneArg(update, seed);
+        result = PyObject_CallFunctionObjArgs(update, seed, NULL);
         if (!result)
             goto error;
         Py_DECREF(result);
@@ -169,7 +169,7 @@ PyObject* rarfile_rar3_loop(PyObject *self, PyObject *args)
         cnt_ptr[1] = (x >> 8) & 0xff;
         cnt_ptr[2] = (x >> 16) & 0xff;
 
-        result = PyObject_CallOneArg(update, cnt);
+        result = PyObject_CallFunctionObjArgs(update, cnt, NULL);
         if (!result)
             goto error;
         Py_DECREF(result);
@@ -182,14 +182,14 @@ PyObject* rarfile_rar3_loop(PyObject *self, PyObject *args)
             if (!d)
                 goto error;
 
-            if (!PyBytes_Check(d) || PyBytes_GET_SIZE(d) != 20)
+            if (!PyBytes_Check(d) || PyBytes_Size(d) != 20)
             {
                 Py_DECREF(d);
                 PyErr_SetString(PyExc_RuntimeError, "digest() did not return SHA1 bytes");
                 goto error;
             }
 
-            iv = static_cast<unsigned char>(PyBytes_AS_STRING(d)[19]);
+            iv = static_cast<unsigned char>(PyBytes_AsString(d)[19]);
             Py_DECREF(d);
         }
     }

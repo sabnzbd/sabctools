@@ -220,7 +220,7 @@ constexpr unsigned char NNTPResponse_decode_uu_char_workaround(const unsigned ch
  * @param format ENCODING_FORMAT_YENC or ENCODING_FORMAT_UU
  */
 static inline void NNTPResponse_set_format(NNTPResponse* instance, PyObject* format) {
-    Py_XSETREF(instance->format, Py_NewRef(format));
+    Py_XDECREF(std::exchange(instance->format, Py_NewRef(format)));
 }
 
 /**
@@ -443,6 +443,7 @@ static int NNTPResponse_append_line(NNTPResponse* instance, std::string_view lin
  */
 static int NNTPResponse_traverse(NNTPResponse* self, visitproc visit, void* arg)
 {
+    Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->data);
     Py_VISIT(self->context);
     Py_VISIT(self->sink);
@@ -484,7 +485,9 @@ static void NNTPResponse_dealloc(NNTPResponse* self)
     PyObject_GC_UnTrack(self);
     NNTPResponse_clear(self);
     free(self->pieces);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* type = Py_TYPE((PyObject*)self);
+    PyObject_GC_Del(self);
+    Py_DECREF((PyObject*)type);
 }
 
 /*
@@ -577,7 +580,7 @@ static PyObject* NNTPResponse_get_block_crcs(NNTPResponse* self, void *closure)
             Py_DECREF(list);
             return NULL;
         }
-        PyList_SET_ITEM(list, i, value);
+        PyList_SetItem(list, i, value);
     }
     return list;
 }
@@ -1021,7 +1024,7 @@ static bool NNTPResponse_grow(NNTPResponse *instance, Py_buffer &dst_buf, char *
     if (PyObject_GetBuffer(instance->data, &dst_buf, PyBUF_WRITABLE) < 0)
         return false;
     data = static_cast<char*>(dst_buf.buf);
-    capacity = PyByteArray_GET_SIZE(instance->data);
+    capacity = PyByteArray_Size(instance->data);
     return true;
 }
 
@@ -1092,7 +1095,7 @@ static bool NNTPResponse_decode_yenc(Decoder *owner, NNTPResponse *instance, con
         return false;
 
     char *data_ptr = static_cast<char*>(dst_buf.buf);
-    Py_ssize_t capacity = PyByteArray_GET_SIZE(instance->data);
+    Py_ssize_t capacity = PyByteArray_Size(instance->data);
 
     RapidYencDecoderEnd end = RYDEC_END_NONE;
 
@@ -1438,7 +1441,7 @@ PyObject* yenc_encode(PyObject* self, PyObject* Py_input_string)
 }
 
 static PyObject* NNTPResponse_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
-    auto* instance = reinterpret_cast<NNTPResponse *>(type->tp_alloc(type, 0));
+    auto* instance = reinterpret_cast<NNTPResponse *>(PyType_GenericAlloc(type, 0));
     if (!instance) return nullptr;
 
     instance->data = nullptr;
@@ -1532,46 +1535,27 @@ static PyGetSetDef NNTPResponse_gets_sets[] = {
     {nullptr, nullptr, nullptr, nullptr, nullptr}
 };
 
-PyTypeObject NNTPResponseType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "sabctools.NNTPResponse",            // tp_name
-    sizeof(NNTPResponse),                // tp_basicsize
-    0,                                   // tp_itemsize
-    (destructor)NNTPResponse_dealloc,    // tp_dealloc
-    0,                                   // tp_vectorcall_offset
-    nullptr,                             // tp_getattr
-    nullptr,                             // tp_setattr
-    nullptr,                             // tp_as_async
-    (reprfunc)NNTPResponse_repr,         // tp_repr
-    nullptr,                             // tp_as_number
-    nullptr,                             // tp_as_sequence
-    nullptr,                             // tp_as_mapping
-    nullptr,                             // tp_hash
-    nullptr,                             // tp_call
-    nullptr,                             // tp_str
-    nullptr,                             // tp_getattro
-    nullptr,                             // tp_setattro
-    nullptr,                             // tp_as_buffer
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC, // tp_flags
-    PyDoc_STR("NNTPResponse"),           // tp_doc
-    (traverseproc)NNTPResponse_traverse, // tp_traverse
-    (inquiry)NNTPResponse_clear,         // tp_clear
-    nullptr,                             // tp_richcompare
-    0,                                   // tp_weaklistoffset
-    nullptr,                             // tp_iter
-    nullptr,                             // tp_iternext
-    nullptr,                             // tp_methods
-    NNTPResponse_members,                // tp_members
-    NNTPResponse_gets_sets,              // tp_getset
-    nullptr,                             // tp_base
-    nullptr,                             // tp_dict
-    nullptr,                             // tp_descr_get
-    nullptr,                             // tp_descr_set
-    0,                                   // tp_dictoffset
-    nullptr,                             // tp_init
-    PyType_GenericAlloc,                 // tp_alloc
-    NNTPResponse_new,                    // tp_new
+static PyType_Slot NNTPResponse_slots[] = {
+    {Py_tp_dealloc, (void*)NNTPResponse_dealloc},
+    {Py_tp_repr, (void*)NNTPResponse_repr},
+    {Py_tp_doc, (void*)PyDoc_STR("NNTPResponse")},
+    {Py_tp_traverse, (void*)NNTPResponse_traverse},
+    {Py_tp_clear, (void*)NNTPResponse_clear},
+    {Py_tp_members, NNTPResponse_members},
+    {Py_tp_getset, NNTPResponse_gets_sets},
+    {Py_tp_new, (void*)NNTPResponse_new},
+    {0, nullptr}
 };
+
+static PyType_Spec NNTPResponse_spec = {
+    "sabctools.NNTPResponse",
+    sizeof(NNTPResponse),
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
+    NNTPResponse_slots
+};
+
+static PyTypeObject* NNTPResponseType = nullptr;
 
 /**
  * Buffer protocol getbuffer implementation for Decoder.
@@ -1597,15 +1581,9 @@ static int Decoder_getbuffer(Decoder* self, Py_buffer *view, int flags)
         flags);
 }
 
-static PyBufferProcs Decoder_bufferprocs = {
-    (getbufferproc)Decoder_getbuffer,
-    nullptr
-};
-
 static PyObject* Decoder_iter(Decoder *self)
 {
-    Py_INCREF(self);
-    return (PyObject*)self;
+    return Py_NewRef((PyObject*)self);
 }
 
 static PyObject* Decoder_iternext(Decoder *self)
@@ -1653,7 +1631,7 @@ static int Decoder_init(Decoder *self, PyObject *args, PyObject *kwds)
 
 static PyObject* Decoder_new(PyTypeObject* type, PyObject* args, PyObject* kwds)
 {
-    auto* self = reinterpret_cast<Decoder *>(type->tp_alloc(type, 0));
+    auto* self = reinterpret_cast<Decoder *>(PyType_GenericAlloc(type, 0));
     if (!self) return NULL;
 
     new (&self->deque) std::deque<NNTPResponse*>();
@@ -1674,6 +1652,7 @@ static PyObject* Decoder_new(PyTypeObject* type, PyObject* args, PyObject* kwds)
 
 static int Decoder_traverse(Decoder *self, visitproc visit, void* arg)
 {
+    Py_VISIT(Py_TYPE((PyObject*)self));
     for (NNTPResponse* item : self->deque)
         Py_VISIT(item);
     Py_VISIT(self->response);
@@ -1696,7 +1675,7 @@ static void Decoder_drop_pending(Decoder *self)
 static int Decoder_clear(Decoder *self)
 {
     for (NNTPResponse* item : self->deque)
-        Py_XDECREF(item);
+        Py_XDECREF((PyObject*)item);
     self->deque.clear();
     Py_CLEAR(self->response);
     Decoder_drop_pending(self);
@@ -1715,7 +1694,9 @@ static void Decoder_dealloc(Decoder *self)
     } else {
         free(self->staging);
     }
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* type = Py_TYPE((PyObject*)self);
+    PyObject_GC_Del(self);
+    Py_DECREF((PyObject*)type);
 }
 
 /**
@@ -1756,7 +1737,7 @@ static Py_ssize_t Decoder_len(Decoder *self)
 Py_ssize_t Decoder_decode(Decoder *self, const char* data, const Py_ssize_t size) {
     auto instance = self->response;
     if (!instance) {
-        instance = reinterpret_cast<NNTPResponse *>(PyObject_CallObject(reinterpret_cast<PyObject *>(&NNTPResponseType), NULL));
+        instance = reinterpret_cast<NNTPResponse *>(PyObject_CallObject(reinterpret_cast<PyObject *>(NNTPResponseType), NULL));
         if (!instance) return -1;
         self->response = instance;
 
@@ -1901,8 +1882,7 @@ static PyObject* Decoder_recv(Decoder *self, PyObject *sock)
     const bool tls = is_unlocked_ssl_socket(sock);
     if (!tls) {
         if (!is_socket(sock)) {
-            PyErr_Format(PyExc_TypeError, "recv() needs a socket.socket or an ssl.SSLSocket, not %s",
-                         Py_TYPE(sock)->tp_name);
+            PyErr_Format(PyExc_TypeError, "recv() needs a socket.socket or an ssl.SSLSocket, not %R", Py_TYPE(sock));
             return NULL;
         }
     }
@@ -2001,8 +1981,8 @@ static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
 
     // Checked rather than duck-typed: the write happens from C with the GIL released,
     // so it needs the real structure, not an object that merely has a write method
-    if (sink && !PyObject_TypeCheck(sink, &FileWriterType)) {
-        PyErr_Format(PyExc_TypeError, "sink must be a FileWriter or None, not %s", Py_TYPE(sink)->tp_name);
+    if (sink && !PyObject_TypeCheck(sink, FileWriterType)) {
+        PyErr_Format(PyExc_TypeError, "sink must be a FileWriter or None, not %R", Py_TYPE(sink));
         return NULL;
     }
 
@@ -2066,17 +2046,17 @@ static PyObject* Decoder_get_pending(Decoder *self, void* closure)
     for (NNTPResponse* item : self->deque) {
         PyObject* context = item->context ? item->context : Py_None;
         Py_INCREF(context);
-        PyTuple_SET_ITEM(result, index++, context);
+        PyTuple_SetItem(result, index++, context);
     }
     if (self->response) {
         PyObject* context = self->response->context ? self->response->context : Py_None;
         Py_INCREF(context);
-        PyTuple_SET_ITEM(result, index++, context);
+        PyTuple_SetItem(result, index++, context);
     }
     for (PendingRequest& request : self->pending) {
         PyObject* context = request.context ? request.context : Py_None;
         Py_INCREF(context);
-        PyTuple_SET_ITEM(result, index++, context);
+        PyTuple_SetItem(result, index++, context);
     }
     return result;
 }
@@ -2100,72 +2080,32 @@ static PyMethodDef Decoder_methods[] = {
     {NULL}
 };
 
-static PyNumberMethods Decoder_as_number = {
-    nullptr,                              // nb_add
-    nullptr,                              // nb_subtract
-    nullptr,                              // nb_multiply
-    nullptr,                              // nb_remainder
-    nullptr,                              // nb_divmod
-    nullptr,                              // nb_power
-    nullptr,                              // nb_negative
-    nullptr,                              // nb_positive
-    nullptr,                              // nb_absolute
-    (inquiry)Decoder_nb_bool,             // nb_bool
+static PyType_Slot Decoder_slots[] = {
+    {Py_tp_dealloc, (void*)Decoder_dealloc},
+    {Py_nb_bool, (void*)Decoder_nb_bool},
+    {Py_sq_length, (void*)Decoder_len},
+    {Py_bf_getbuffer, (void*)Decoder_getbuffer},
+    {Py_tp_doc, (void*)PyDoc_STR("Decoder")},
+    {Py_tp_traverse, (void*)Decoder_traverse},
+    {Py_tp_clear, (void*)Decoder_clear},
+    {Py_tp_iter, (void*)Decoder_iter},
+    {Py_tp_iternext, (void*)Decoder_iternext},
+    {Py_tp_methods, Decoder_methods},
+    {Py_tp_getset, Decoder_getsetters},
+    {Py_tp_init, (void*)Decoder_init},
+    {Py_tp_new, (void*)Decoder_new},
+    {0, nullptr}
 };
 
-static PySequenceMethods Decoder_as_sequence = {
-    (lenfunc)Decoder_len,                 // sq_length
-    nullptr,                              // sq_concat
-    nullptr,                              // sq_repeat
-    nullptr,                              // sq_item
-    nullptr,                              // sq_slice
-    nullptr,                              // sq_ass_item
-    nullptr,                              // sq_ass_slice
-    nullptr,                              // sq_contains
-    nullptr,                              // sq_inplace_concat
-    nullptr,                              // sq_inplace_repeat
+static PyType_Spec Decoder_spec = {
+    "sabctools.Decoder",
+    sizeof(Decoder),
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
+    Decoder_slots
 };
 
-PyTypeObject DecoderType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "sabctools.Decoder",                  // tp_name
-    sizeof(Decoder),                      // tp_basicsize
-    0,                                    // tp_itemsize
-    (destructor)Decoder_dealloc,          // tp_dealloc
-    0,                                    // tp_print
-    nullptr,                              // tp_getattr
-    nullptr,                              // tp_setattr
-    nullptr,                              // tp_compare / tp_reserved
-    nullptr,                              // tp_repr
-    &Decoder_as_number,                   // tp_as_number
-    &Decoder_as_sequence,                 // tp_as_sequence
-    nullptr,                              // tp_as_mapping
-    nullptr,                              // tp_hash
-    nullptr,                              // tp_call
-    nullptr,                              // tp_str
-    nullptr,                              // tp_getattro
-    nullptr,                              // tp_setattro
-    &Decoder_bufferprocs,                 // tp_as_buffer
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC, // tp_flags
-    PyDoc_STR("Decoder"),                 // tp_doc
-    (traverseproc)Decoder_traverse,       // tp_traverse
-    (inquiry)Decoder_clear,               // tp_clear
-    nullptr,                              // tp_richcompare
-    0,                                    // tp_weaklistoffset
-    (getiterfunc)Decoder_iter,            // tp_iter
-    (iternextfunc)Decoder_iternext,       // tp_iternext
-    Decoder_methods,                      // tp_methods
-    nullptr,                              // tp_members
-    Decoder_getsetters,                   // tp_getset
-    nullptr,                              // tp_base
-    nullptr,                              // tp_dict
-    nullptr,                              // tp_descr_get
-    nullptr,                              // tp_descr_set
-    0,                                    // tp_dictoffset
-    (initproc)Decoder_init,               // tp_init
-    PyType_GenericAlloc,                  // tp_alloc
-    Decoder_new,                          // tp_new
-};
+static PyTypeObject* DecoderType = nullptr;
 
 struct EnumEntry {
     const char* name;
@@ -2213,7 +2153,9 @@ static PyObject* create_int_enum(const char* enum_name, const EnumEntry* entries
 }
 
 bool yenc_init(PyObject *m) {
-    if (PyType_Ready(&DecoderType) < 0 ||  PyType_Ready(&NNTPResponseType) < 0) return false;
+    DecoderType = reinterpret_cast<PyTypeObject *>(PyType_FromSpec(&Decoder_spec));
+    NNTPResponseType = reinterpret_cast<PyTypeObject *>(PyType_FromSpec(&NNTPResponse_spec));
+    if (!DecoderType || !NNTPResponseType) return false;
 
     rapidyenc_encode_init();
     rapidyenc_decode_init();
@@ -2234,10 +2176,10 @@ bool yenc_init(PyObject *m) {
         goto error;
 
     // Add objects to module
-    if (PyModule_AddType(m, &DecoderType) < 0)
+    if (PyModule_AddType(m, DecoderType) < 0)
         goto error;
 
-    if (PyModule_AddType(m, &NNTPResponseType) < 0)
+    if (PyModule_AddType(m, NNTPResponseType) < 0)
         goto error;
 
     // Steals reference to encoding_enum

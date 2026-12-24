@@ -98,7 +98,7 @@ bool filewriter_init(PyObject *);
 
 extern PyObject *SparseUnsupported;
 
-extern PyTypeObject FileWriterType;
+extern PyTypeObject *FileWriterType;
 
 /*
  * Write a whole buffer at an absolute offset, without touching the Python API.
