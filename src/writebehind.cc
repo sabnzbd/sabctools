@@ -124,15 +124,15 @@ void writer_thread() {
         bool was_closed = false;
         unsigned long error_code = 0;
         filewriter_write_raw(job.writer, job.buffer, job.length, job.offset, &was_closed, &error_code);
-        if (was_closed) {
-            job.writer->async_closed.store(true, std::memory_order_relaxed);
-        } else if (error_code) {
-            unsigned long none = 0;
-            job.writer->async_error.compare_exchange_strong(none, error_code, std::memory_order_relaxed);
-        }
         bool failed = was_closed || error_code;
         if (failed) {
             std::lock_guard<std::mutex> guard(job.writer->failed_lock);
+            if (was_closed) {
+                job.writer->async_closed.store(true, std::memory_order_relaxed);
+            } else {
+                unsigned long none = 0;
+                job.writer->async_error.compare_exchange_strong(none, error_code, std::memory_order_relaxed);
+            }
             job.writer->failed.emplace_back(job.offset, job.length);
         }
 

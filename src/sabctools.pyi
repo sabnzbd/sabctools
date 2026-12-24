@@ -33,6 +33,13 @@ class WriteStats(TypedDict):
     max_nanos: int
     """Nanoseconds the slowest single write took"""
 
+def set_max_open_files(count: int) -> None:
+    """Limit how many files all FileWriters together hold open, 32 by default.
+
+    Past it, the least recently used ones without a write in progress are closed, and
+    reopened by the next use. Files being written at the same time can exceed it.
+    """
+
 def write_stats(reset: bool = False) -> WriteStats:
     """Totals for every write through every FileWriter.
 
@@ -64,7 +71,8 @@ def set_write_behind(threads: int, memory: int = 0) -> None:
 
     A write-behind write that fails after the response it came from has completed cannot
     be reported on that response. It is recorded on the FileWriter: later responses to
-    that file report sink_failed, and FileWriter.flush() raises it.
+    that file report sink_failed, and FileWriter.flush() raises it, until
+    FileWriter.take_failed() is called.
     """
 
 def write_behind_stats(reset: bool = False) -> WriteBehindStats: ...
@@ -564,11 +572,15 @@ class FileWriter:
     and writes at absolute offsets so several threads may write to one file at once
     without a lock. On Windows this uses WriteFile with an OVERLAPPED offset, which
     Python itself has no equivalent for: os.pwrite is Unix only.
+
+    An idle file can be closed to stay within set_max_open_files(). The next use reopens
+    it, raising FileNotFoundError when it was deleted or renamed rather than creating it.
     """
 
     def __init__(self, path: str | bytes | PathLike) -> None:
         """Open path for writing, creating it if it does not exist."""
     closed: bool
+    """close() was called. False for a file closed only for being idle."""
     in_use: bool
     """A Decoder request or response is still streaming into this file"""
     path: Optional[str]
@@ -595,12 +607,16 @@ class FileWriter:
         """Wait for queued write-behind writes to this file, raising the first that failed.
 
         The failure stays: every later flush() raises it again and later write-behind
-        writes to the file are refused, so retry the ranges failed_ranges() lists
-        on a new FileWriter."""
+        writes to the file are refused, until take_failed() is called."""
 
     def failed_ranges(self) -> list[tuple[int, int]]:
         """Wait for queued write-behind writes to this file, then list the offset and length
         of those that failed, sorted and merged."""
+
+    def take_failed(self) -> list[tuple[int, int]]:
+        """Like failed_ranges(), but forgets them, so the file accepts write-behind writes again.
+
+        Each failed write is returned by one call only, also with several threads calling."""
 
     def close(self) -> None:
         """Close the file. Idempotent, and waits for any writes still in flight."""

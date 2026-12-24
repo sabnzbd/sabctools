@@ -717,11 +717,8 @@ static void NNTPResponse_flush_sink_nogil(Decoder *owner, NNTPResponse *instance
     Py_ssize_t written = 0;
     if (owner->staging_pooled) {
         error_code = writer->async_error.load(std::memory_order_relaxed);
-        was_closed = writer->async_closed.load(std::memory_order_relaxed);
-        if (!was_closed && !error_code) {
-            std::shared_lock<std::shared_mutex> guard(writer->lock);
-            was_closed = writer->handle == SABCTOOLS_INVALID_HANDLE;
-        }
+        was_closed = writer->async_closed.load(std::memory_order_relaxed) ||
+                     writer->closed.load(std::memory_order_acquire);
         if (!was_closed && !error_code) {
             written = length;
             writebehind_submit(writer, owner->staging, written, static_cast<long long>(instance->sink_offset));

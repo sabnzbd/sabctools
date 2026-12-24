@@ -86,6 +86,12 @@ static PyMethodDef sabctools_methods[] = {
         "write_stats(reset=False)"
     },
     {
+        "set_max_open_files",
+        filewriter_set_max_open,
+        METH_O,
+        "set_max_open_files(count)"
+    },
+    {
         "set_write_behind",
         (PyCFunction)(void (*)(void))writebehind_configure,
         METH_VARARGS | METH_KEYWORDS,

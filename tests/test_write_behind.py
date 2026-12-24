@@ -366,6 +366,70 @@ class TestErrors:
             assert any(start <= max(begin, limit) and begin + size <= start + length for start, length in ranges)
         writer.close()
 
+    def test_nothing_to_take_after_success(self, tmp_path):
+        writer = sabctools.FileWriter(str(tmp_path / "ok.bin"))
+        decoder = sabctools.Decoder(STAGING)
+        decoder.expect("ok", writer)
+        feed(decoder, build_article(os.urandom(1000)))
+        assert writer.take_failed() == []
+        writer.close()
+
+    def test_a_write_can_follow_a_taken_failure(self, tmp_path):
+        """The file is deleted while closed for being idle, so queued writes fail until it is back"""
+        path = tmp_path / "failing.bin"
+        writer = sabctools.FileWriter(path)
+        sabctools.set_max_open_files(1)
+        other = sabctools.FileWriter(tmp_path / "other.bin")
+        sabctools.set_max_open_files(32)
+        path.unlink()
+
+        payload = os.urandom(1000)
+
+        def stream():
+            decoder = sabctools.Decoder(STAGING)
+            decoder.expect("article", writer)
+            return feed(decoder, build_article(payload, begin=500, total=1500))[0]
+
+        assert not stream().sink_failed, "queued, so it fails after its response"
+        with pytest.raises(FileNotFoundError):
+            writer.flush()
+        assert stream().sink_failed, "refused until the failure is taken"
+        assert not path.exists()
+
+        assert writer.failed_ranges() == [(500, 1000)]
+        assert writer.take_failed() == [(500, 1000)]
+        assert writer.take_failed() == writer.failed_ranges() == []
+        writer.flush()
+
+        path.touch()
+        assert not stream().sink_failed
+        writer.flush()
+        assert path.read_bytes() == bytes(500) + payload
+        writer.close()
+        other.close()
+
+    def test_streaming_to_more_files_than_may_be_open(self, tmp_path):
+        sabctools.set_max_open_files(2)
+        try:
+            writers = [sabctools.FileWriter(tmp_path / f"{index}.bin") for index in range(8)]
+            payloads = [os.urandom(3 * STAGING) for _ in writers]
+            decoders = [sabctools.Decoder(STAGING) for _ in writers]
+            size = STAGING
+            for part in range(3):
+                for writer, payload, decoder in zip(writers, payloads, decoders):
+                    begin = part * size
+                    decoder.expect(part, writer)
+                    article = build_article(
+                        payload[begin : begin + size], begin=begin, total=len(payload), part=part + 1
+                    )
+                    assert not feed(decoder, article)[0].sink_failed
+            for writer, payload in zip(writers, payloads):
+                writer.close()
+                assert writer.take_failed() == []
+                assert open(writer.path, "rb").read() == payload
+        finally:
+            sabctools.set_max_open_files(32)
+
 
 class TestLifetime:
     def test_a_dropped_writer_is_released_once_its_writes_land(self, tmp_path):

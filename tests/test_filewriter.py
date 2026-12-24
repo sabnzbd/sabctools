@@ -1,5 +1,6 @@
 import gc
 import os
+import subprocess
 import sys
 import threading
 import weakref
@@ -292,6 +293,201 @@ class TestConcurrency:
         for thread in threads:
             thread.join()
         assert writer.closed is True
+
+
+def is_held_open(path: str) -> bool:
+    """Does this process have the file open"""
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        # Sharing with nobody is refused while any other handle is open
+        handle = kernel32.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)
+        if handle == ctypes.c_void_p(-1).value:
+            assert ctypes.get_last_error() == 32
+            return True
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return False
+
+    wanted = os.stat(path)
+    for descriptor in os.listdir("/dev/fd"):
+        try:
+            if os.path.samestat(os.fstat(int(descriptor)), wanted):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+class TestIdleFiles:
+    LIMIT = 3
+
+    @pytest.fixture(autouse=True)
+    def limit(self):
+        sabctools.set_max_open_files(self.LIMIT)
+        yield
+        sabctools.set_max_open_files(32)
+
+    @pytest.fixture
+    def writers(self, tmp_path):
+        writers = [sabctools.FileWriter(tmp_path / f"{index}.bin") for index in range(self.LIMIT + 2)]
+        yield writers
+        for writer in writers:
+            writer.close()
+
+    @staticmethod
+    def held_open(writers):
+        return [is_held_open(os.fspath(writer.path)) for writer in writers]
+
+    def test_the_oldest_are_closed_past_the_limit(self, writers):
+        assert self.held_open(writers) == [False, False, True, True, True]
+        assert not any(writer.closed for writer in writers)
+
+    def test_use_keeps_a_file_open(self, writers):
+        writers[2].write(b"x", 0)
+        writers[0].write(b"x", 0)
+        assert self.held_open(writers) == [True, False, True, False, True]
+
+    def test_a_lower_limit_applies_at_once(self, writers):
+        sabctools.set_max_open_files(1)
+        assert self.held_open(writers) == [False, False, False, False, True]
+
+    @pytest.mark.parametrize("count", [0, -1])
+    def test_the_limit_must_be_positive(self, count):
+        with pytest.raises(ValueError):
+            sabctools.set_max_open_files(count)
+
+    def test_a_write_reopens_the_file_without_truncating_it(self, writers):
+        for value in range(3):
+            for writer in writers:
+                writer.write(bytes([65 + value]), value)
+        for writer in writers:
+            assert open(writer.path, "rb").read() == b"ABC"
+
+    def test_size_and_preallocate_reopen_the_file(self, writers):
+        writers[0].preallocate(5000)
+        sabctools.set_max_open_files(1)
+        writers[1].write(b"x", 0)
+        assert not is_held_open(os.fspath(writers[0].path))
+        assert writers[0].size == 5000
+        assert is_sparse(writers[0].path)
+
+    def test_a_deleted_file_is_not_created_again(self, writers):
+        os.remove(writers[0].path)
+        for use in (lambda: writers[0].write(b"x", 0), lambda: writers[0].size, lambda: writers[0].preallocate(1)):
+            with pytest.raises(FileNotFoundError) as error:
+                use()
+            assert error.value.filename == writers[0].path
+        assert not os.path.exists(writers[0].path)
+        assert writers[0].closed is False
+
+    def test_close_is_final_for_an_idle_file(self, writers):
+        writers[0].close()
+        assert writers[0].closed is True
+        with pytest.raises(ValueError):
+            writers[0].write(b"x", 0)
+        assert not is_held_open(os.fspath(writers[0].path))
+
+    def test_an_idle_writer_cannot_be_reinitialised(self, writers, tmp_path):
+        with pytest.raises(RuntimeError):
+            writers[0].__init__(tmp_path / "other.bin")
+
+    def test_a_relative_path_survives_a_change_of_directory(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        writer = sabctools.FileWriter("relative.bin")
+        sabctools.set_max_open_files(1)
+        other = sabctools.FileWriter(tmp_path / "other.bin")
+        (tmp_path / "elsewhere").mkdir()
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        writer.write(b"moved", 0)
+        writer.close()
+        other.close()
+        assert (tmp_path / "relative.bin").read_bytes() == b"moved"
+
+    def test_writes_while_files_are_closed_and_reopened(self, tmp_path):
+        """More threads than files allowed open, so handles are closed and reopened all the time"""
+        sabctools.set_max_open_files(1)
+        writers = [sabctools.FileWriter(tmp_path / f"busy{index}.bin") for index in range(6)]
+        chunk, chunks = 1000, 200
+        errors = []
+
+        def write(offset):
+            try:
+                for index in range(offset, chunks, 4):
+                    for number, writer in enumerate(writers):
+                        writer.write(bytes([number + index % 100]) * chunk, index * chunk)
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=write, args=(offset,), daemon=True) for offset in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        assert not any(thread.is_alive() for thread in threads), "deadlocked"
+        assert not errors
+        for writer in writers:
+            writer.close()
+        for number, writer in enumerate(writers):
+            expected = b"".join(bytes([number + index % 100]) * chunk for index in range(chunks))
+            assert open(writer.path, "rb").read() == expected
+
+    def test_close_while_the_file_is_being_reopened(self, tmp_path):
+        """close() leaves the file closed, whichever way it races a write reopening it"""
+        sabctools.set_max_open_files(1)
+        other = sabctools.FileWriter(tmp_path / "other.bin")
+        for index in range(100):
+            writer = sabctools.FileWriter(tmp_path / f"raced{index}.bin")
+            errors = []
+            running = threading.Event()
+
+            def write():
+                try:
+                    while True:
+                        other.write(b"x", 0)
+                        writer.write(b"x", 0)
+                        running.set()
+                except ValueError:
+                    pass
+                except Exception as error:
+                    errors.append(error)
+
+            threads = [threading.Thread(target=write, daemon=True) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            assert running.wait(10)
+            writer.close()
+            assert not is_held_open(os.fspath(writer.path))
+            for thread in threads:
+                thread.join(10)
+            assert not any(thread.is_alive() for thread in threads)
+            assert not errors
+        other.close()
+
+    def test_dropping_writers_while_others_close_idle_ones(self, tmp_path):
+        sabctools.set_max_open_files(1)
+
+        def churn(name):
+            for index in range(200):
+                sabctools.FileWriter(tmp_path / f"{name}{index % 5}.bin").write(b"x", 0)
+
+        threads = [threading.Thread(target=churn, args=(name,), daemon=True) for name in "abcd"]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        assert not any(thread.is_alive() for thread in threads)
+        assert len(list(tmp_path.iterdir())) == 20
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="handles are not inherited unless asked for")
+def test_a_child_process_does_not_inherit_the_file(target):
+    with sabctools.FileWriter(target):
+        script = "import os, sys; w = os.stat(sys.argv[1]); print(any(os.path.samestat(os.stat(f), w) for f in %s))"
+        names = "[p for p in (f'/dev/fd/{n}' for n in range(256)) if os.path.exists(p)]"
+        command = [sys.executable, "-c", script % names, target]
+        assert subprocess.check_output(command, close_fds=False).strip() == b"False"
 
 
 class TestReferenceCounting:
