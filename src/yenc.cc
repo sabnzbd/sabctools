@@ -1405,7 +1405,7 @@ static PyObject* NNTPResponse_repr(NNTPResponse* self)
 static PyMemberDef NNTPResponse_members[] = {
     {"status_code", T_INT, offsetof(NNTPResponse, status_code), READONLY, ""},
     {"context", T_OBJECT, offsetof(NNTPResponse, context), READONLY, ""},
-    {"message", T_OBJECT_EX, offsetof(NNTPResponse, message), READONLY, ""},
+    {"message", T_OBJECT, offsetof(NNTPResponse, message), READONLY, ""},
     {"lines", T_OBJECT, offsetof(NNTPResponse, lines), READONLY, ""},
     {"format", T_OBJECT, offsetof(NNTPResponse, format), READONLY, ""},
     {"file_name", T_OBJECT, offsetof(NNTPResponse, file_name), READONLY, ""},
