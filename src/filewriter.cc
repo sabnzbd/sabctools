@@ -20,6 +20,7 @@
 #include "writebehind.h"
 
 #include <errno.h>
+#include <structmember.h>
 // memset, for zeroing the OVERLAPPED on Windows
 #include <string.h>
 #include <algorithm>
@@ -48,7 +49,7 @@ static struct {
 } filewriter_stats;
 
 static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwargs)) {
-    FileWriter *self = (FileWriter *)type->tp_alloc(type, 0);
+    FileWriter *self = (FileWriter *)PyType_GenericAlloc(type, 0);
     if (!self) return NULL;
     self->handle = SABCTOOLS_INVALID_HANDLE;
     self->path = NULL;
@@ -98,12 +99,13 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
 #if defined(_WIN32) || defined(__CYGWIN__)
     PyObject *as_str = NULL;
     if (PyBytes_Check(fspath)) {
-        as_str = PyUnicode_DecodeFSDefaultAndSize(PyBytes_AS_STRING(fspath), PyBytes_GET_SIZE(fspath));
+        as_str = PyUnicode_DecodeFSDefaultAndSize(PyBytes_AsString(fspath), PyBytes_Size(fspath));
         if (!as_str) {
             Py_DECREF(fspath);
             return -1;
         }
-        Py_SETREF(fspath, as_str);
+        Py_DECREF(fspath);
+        fspath = as_str;
     }
 
     wchar_t *wide = PyUnicode_AsWideCharString(fspath, NULL);
@@ -138,7 +140,7 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
     }
 
     int handle;
-    const char *filename = PyBytes_AS_STRING(encoded);
+    const char *filename = PyBytes_AsString(encoded);
     Py_BEGIN_ALLOW_THREADS
     do {
         handle = open(filename, O_CREAT | O_WRONLY, 0666);
@@ -154,7 +156,7 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
 #endif
 
     self->handle = handle;
-    Py_XSETREF(self->path, fspath);
+    Py_XDECREF(std::exchange(self->path, fspath));
     return 0;
 }
 
@@ -169,7 +171,9 @@ static void FileWriter_dealloc(FileWriter *self) {
     self->failed_lock.~mutex();
     self->failed.~vector();
     self->queued.~vector();
-    Py_TYPE(self)->tp_free((PyObject *)self);
+    PyTypeObject *type = Py_TYPE((PyObject *)self);
+    PyObject_Free(self);
+    Py_DECREF((PyObject *)type);
 }
 
 /*
@@ -460,8 +464,7 @@ static PyObject *FileWriter_enter(FileWriter *self, PyObject *Py_UNUSED(ignored)
         PyErr_SetString(PyExc_ValueError, "FileWriter is closed");
         return NULL;
     }
-    Py_INCREF(self);
-    return (PyObject *)self;
+    return Py_NewRef((PyObject *)self);
 }
 
 static PyObject *FileWriter_exit(FileWriter *self, PyObject *Py_UNUSED(args)) {
@@ -619,52 +622,39 @@ static PyGetSetDef FileWriter_getset[] = {
     {NULL, NULL, NULL, NULL, NULL}
 };
 
-PyTypeObject FileWriterType = {
-    PyVarObject_HEAD_INIT(nullptr, 0)
-    "sabctools.FileWriter",                 // tp_name
-    sizeof(FileWriter),                     // tp_basicsize
-    0,                                      // tp_itemsize
-    (destructor)FileWriter_dealloc,         // tp_dealloc
-    0,                                      // tp_vectorcall_offset
-    nullptr,                                // tp_getattr
-    nullptr,                                // tp_setattr
-    nullptr,                                // tp_as_async
-    (reprfunc)FileWriter_repr,              // tp_repr
-    nullptr,                                // tp_as_number
-    nullptr,                                // tp_as_sequence
-    nullptr,                                // tp_as_mapping
-    nullptr,                                // tp_hash
-    nullptr,                                // tp_call
-    nullptr,                                // tp_str
-    nullptr,                                // tp_getattro
-    nullptr,                                // tp_setattro
-    nullptr,                                // tp_as_buffer
-    Py_TPFLAGS_DEFAULT,                     // tp_flags
-    PyDoc_STR("FileWriter(path)"),          // tp_doc
-    nullptr,                                // tp_traverse
-    nullptr,                                // tp_clear
-    nullptr,                                // tp_richcompare
-    offsetof(FileWriter, weakreflist),      // tp_weaklistoffset
-    nullptr,                                // tp_iter
-    nullptr,                                // tp_iternext
-    FileWriter_methods,                     // tp_methods
-    nullptr,                                // tp_members
-    FileWriter_getset,                      // tp_getset
-    nullptr,                                // tp_base
-    nullptr,                                // tp_dict
-    nullptr,                                // tp_descr_get
-    nullptr,                                // tp_descr_set
-    0,                                      // tp_dictoffset
-    (initproc)FileWriter_init,              // tp_init
-    PyType_GenericAlloc,                    // tp_alloc
-    FileWriter_new,                         // tp_new
+static PyMemberDef FileWriter_members[] = {
+    {"__weaklistoffset__", T_PYSSIZET, offsetof(FileWriter, weakreflist), READONLY, NULL},
+    {NULL, 0, 0, 0, NULL}
 };
+
+static PyType_Slot FileWriter_slots[] = {
+    {Py_tp_dealloc, (void *)FileWriter_dealloc},
+    {Py_tp_repr, (void *)FileWriter_repr},
+    {Py_tp_doc, (void *)PyDoc_STR("FileWriter(path)")},
+    {Py_tp_methods, FileWriter_methods},
+    {Py_tp_members, FileWriter_members},
+    {Py_tp_getset, FileWriter_getset},
+    {Py_tp_init, (void *)FileWriter_init},
+    {Py_tp_new, (void *)FileWriter_new},
+    {0, NULL}
+};
+
+static PyType_Spec FileWriter_spec = {
+    "sabctools.FileWriter",
+    sizeof(FileWriter),
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE,
+    FileWriter_slots
+};
+
+PyTypeObject *FileWriterType = NULL;
 
 PyObject *SparseUnsupported = NULL;
 
 bool filewriter_init(PyObject *m) {
-    if (PyType_Ready(&FileWriterType) < 0) return false;
-    if (PyModule_AddType(m, &FileWriterType) < 0) return false;
+    FileWriterType = (PyTypeObject *)PyType_FromSpec(&FileWriter_spec);
+    if (!FileWriterType) return false;
+    if (PyModule_AddType(m, FileWriterType) < 0) return false;
 
     SparseUnsupported = PyErr_NewExceptionWithDoc("sabctools.SparseUnsupported",
                                                   "The filesystem cannot store the file with holes in it.",

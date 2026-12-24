@@ -18,13 +18,15 @@
 
 #include "sparse.h"
 
-PyObject *Py_msvcrt_module = NULL;
-PyObject *get_osfhandle_string = NULL;
+#if defined(_WIN32) || defined(__CYGWIN__)
+static PyObject *msvcrt_module = NULL;
+static PyObject *get_osfhandle_string = NULL;
+#endif
 
 void sparse_init()
 {
 #if defined(_WIN32) || defined(__CYGWIN__)
-    Py_msvcrt_module = PyImport_ImportModule("msvcrt");
+    msvcrt_module = PyImport_ImportModule("msvcrt");
     get_osfhandle_string = PyUnicode_FromString("get_osfhandle");
 #endif
 }
@@ -48,7 +50,7 @@ PyObject *sparse(PyObject *self, PyObject *args)
 
     HANDLE handle = NULL;
 
-    if (Py_msvcrt_module == NULL)
+    if (msvcrt_module == NULL)
     {
         PyErr_SetString(PyExc_SystemError, "msvcrt module not loaded.");
         goto error;
@@ -65,7 +67,7 @@ PyObject *sparse(PyObject *self, PyObject *args)
         goto error;
     }
 
-    if (!(Py_file_handle = PyObject_CallMethodObjArgs(Py_msvcrt_module, get_osfhandle_string, Py_file_fileno, NULL)))
+    if (!(Py_file_handle = PyObject_CallMethodObjArgs(msvcrt_module, get_osfhandle_string, Py_file_fileno, NULL)))
     {
         PyErr_SetString(PyExc_SystemError, "Failed calling get_osfhandle function.");
         goto error;

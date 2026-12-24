@@ -70,9 +70,17 @@ static bool name_from_python(PyObject* object, std::string* name) {
     PyObject* bytes = PyUnicode_AsEncodedString(object, "utf-8", "surrogateescape");
     if (bytes == NULL)
         return false;
-    name->assign(PyBytes_AS_STRING(bytes), (size_t)PyBytes_GET_SIZE(bytes));
+    name->assign(PyBytes_AsString(bytes), (size_t)PyBytes_Size(bytes));
     Py_DECREF(bytes);
     return true;
+}
+
+/* A new list of what an iterable holds, or NULL with message as the TypeError of anything else */
+static PyObject* sequence_to_list(PyObject* object, const char* message) {
+    PyObject* list = PySequence_List(object);
+    if (list == NULL && PyErr_ExceptionMatches(PyExc_TypeError))
+        PyErr_SetString(PyExc_TypeError, message);
+    return list;
 }
 
 /* name_from_python for PyArg_ParseTupleAndKeywords's O& */
@@ -345,7 +353,7 @@ static auto without_gil(Call call) -> decltype(call()) {
 static PyObject* Par2Repairer_new(PyTypeObject* type, PyObject* args, PyObject* kwds) {
     (void)args;
     (void)kwds;
-    Par2RepairerObject* self = (Par2RepairerObject*)type->tp_alloc(type, 0);
+    Par2RepairerObject* self = (Par2RepairerObject*)PyType_GenericAlloc(type, 0);
     if (self == NULL)
         return NULL;
 
@@ -372,6 +380,7 @@ static PyObject* Par2Repairer_new(PyTypeObject* type, PyObject* args, PyObject* 
 }
 
 static int Par2Repairer_traverse(Par2RepairerObject* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE((PyObject*)self));
     Py_VISIT(self->in_place_files);
     Py_VISIT(self->progress_callback);
     Py_VISIT(self->file_done_callback);
@@ -402,7 +411,9 @@ static void Par2Repairer_dealloc(Par2RepairerObject* self) {
     Py_XDECREF(self->file_done_callback);
     Py_XDECREF(self->error_callback);
     Py_XDECREF(self->warning_callback);
-    Py_TYPE(self)->tp_free((PyObject*)self);
+    PyTypeObject* type = Py_TYPE((PyObject*)self);
+    PyObject_GC_Del(self);
+    Py_DECREF((PyObject*)type);
 }
 
 static int Par2Repairer_init(Par2RepairerObject* self, PyObject* args, PyObject* kwds) {
@@ -431,13 +442,13 @@ static int Par2Repairer_init(Par2RepairerObject* self, PyObject* args, PyObject*
 
     std::vector<std::string> extras;
     if (extrafiles && extrafiles != Py_None) {
-        PyObject* seq = PySequence_Fast(extrafiles, "extrafiles must be a sequence of str");
+        PyObject* seq = sequence_to_list(extrafiles, "extrafiles must be a sequence of str");
         if (seq == NULL)
             return -1;
-        Py_ssize_t count = PySequence_Fast_GET_SIZE(seq);
+        Py_ssize_t count = PyList_Size(seq);
         for (Py_ssize_t i = 0; i < count; i++) {
             std::string path;
-            if (!name_from_python(PySequence_Fast_GET_ITEM(seq, i), &path)) {
+            if (!name_from_python(PyList_GetItem(seq, i), &path)) {
                 Py_DECREF(seq);
                 return -1;
             }
@@ -624,7 +635,7 @@ static PyObject* Par2Repairer_block_checksums(Par2RepairerObject* self, PyObject
             Py_DECREF(list);
             return NULL;
         }
-        PyList_SET_ITEM(list, (Py_ssize_t)i, value);
+        PyList_SetItem(list, (Py_ssize_t)i, value);
     }
     return list;
 }
@@ -656,7 +667,7 @@ static PyObject* Par2Repairer_block_md5s(Par2RepairerObject* self, PyObject* arg
             Py_DECREF(list);
             return NULL;
         }
-        PyList_SET_ITEM(list, (Py_ssize_t)i, value);
+        PyList_SetItem(list, (Py_ssize_t)i, value);
     }
     return list;
 }
@@ -692,7 +703,7 @@ static PyObject* Par2Repairer_repair(Par2RepairerObject* self, PyObject* Py_UNUS
     PyObject* in_place_files = PyList_New(0);
     if (in_place_files == NULL)
         return NULL;
-    Py_XSETREF(self->in_place_files, in_place_files);
+    Py_XDECREF(std::exchange(self->in_place_files, in_place_files));
 
     par2::Result result;
     par2::Par2Verifier* verifier = self->verifier;
@@ -715,15 +726,15 @@ static PyObject* Par2Repairer_load_more(Par2RepairerObject* self, PyObject* parf
     if (!ready_and_loaded(self, "load_more"))
         return NULL;
 
-    PyObject* sequence = PySequence_Fast(parfiles, "load_more() takes a sequence of str");
+    PyObject* sequence = sequence_to_list(parfiles, "load_more() takes a sequence of str");
     if (sequence == NULL)
         return NULL;
 
     std::vector<std::string> paths;
-    Py_ssize_t count = PySequence_Fast_GET_SIZE(sequence);
+    Py_ssize_t count = PyList_Size(sequence);
     for (Py_ssize_t i = 0; i < count; i++) {
         std::string path;
-        if (!name_from_python(PySequence_Fast_GET_ITEM(sequence, i), &path)) {
+        if (!name_from_python(PyList_GetItem(sequence, i), &path)) {
             Py_DECREF(sequence);
             return NULL;
         }
@@ -780,15 +791,15 @@ static PyObject* Par2Repairer_set_known_blocks(Par2RepairerObject* self, PyObjec
         if (!name_from_python(key, &filename))
             return NULL;
 
-        PyObject* sequence = PySequence_Fast(value, "block values must be a sequence");
+        PyObject* sequence = sequence_to_list(value, "block values must be a sequence");
         if (sequence == NULL)
             return NULL;
 
-        Py_ssize_t count = PySequence_Fast_GET_SIZE(sequence);
+        Py_ssize_t count = PyList_Size(sequence);
         std::vector<par2::KnownBlock> blocks;
         blocks.reserve((size_t)count);
         for (Py_ssize_t i = 0; i < count; i++) {
-            PyObject* item = PySequence_Fast_GET_ITEM(sequence, i);
+            PyObject* item = PyList_GetItem(sequence, i);
             if (item == Py_None) {
                 blocks.push_back(par2::kbUnknown);
                 continue;
@@ -851,27 +862,27 @@ static PyObject* Par2Repairer_set_damaged_ranges(Par2RepairerObject* self, PyObj
     std::map<std::string, std::vector<par2::Par2ByteRange> > damaged;
 
     bool failed = false;
-    for (Py_ssize_t item = 0; item < PyList_GET_SIZE(items) && !failed; item++) {
+    for (Py_ssize_t item = 0; item < PyList_Size(items) && !failed; item++) {
         PyObject *key, *value;
         std::string filename;
-        if (!PyArg_ParseTuple(PyList_GET_ITEM(items, item), "OO", &key, &value) ||
+        if (!PyArg_ParseTuple(PyList_GetItem(items, item), "OO", &key, &value) ||
             !name_from_python(key, &filename)) {
             failed = true;
             break;
         }
 
-        PyObject* sequence = PySequence_Fast(value, "ranges must be a sequence of (offset, length)");
+        PyObject* sequence = sequence_to_list(value, "ranges must be a sequence of (offset, length)");
         if (sequence == NULL) {
             failed = true;
             break;
         }
 
-        Py_ssize_t count = PySequence_Fast_GET_SIZE(sequence);
+        Py_ssize_t count = PyList_Size(sequence);
         std::vector<par2::Par2ByteRange> ranges;
         ranges.reserve((size_t)count);
         for (Py_ssize_t i = 0; i < count && !failed; i++) {
             PyObject *offset, *length;
-            if (!PyArg_ParseTuple(PySequence_Fast_GET_ITEM(sequence, i), "O!O!;a range is (offset, length)",
+            if (!PyArg_ParseTuple(PyList_GetItem(sequence, i), "O!O!;a range is (offset, length)",
                                   &PyLong_Type, &offset, &PyLong_Type, &length)) {
                 failed = true;
                 break;
@@ -1188,7 +1199,7 @@ static PyObject* get_backup_files(Par2RepairerObject* self, void*) {
             Py_DECREF(list);
             return NULL;
         }
-        PyList_SET_ITEM(list, (Py_ssize_t)i, name);
+        PyList_SetItem(list, (Py_ssize_t)i, name);
     }
     return list;
 }
@@ -1228,8 +1239,7 @@ static int set_callback(PyObject** slot, PyObject* value, const char* name) {
         PyErr_Format(PyExc_TypeError, "%s must be callable or None", name);
         return -1;
     }
-    Py_INCREF(value);
-    Py_XSETREF(*slot, value);
+    Py_XDECREF(std::exchange(*slot, Py_NewRef(value)));
     return 0;
 }
 
@@ -1322,45 +1332,25 @@ static PyGetSetDef Par2Repairer_getset[] = {
      "code is a Par2WarningCode. Nothing else reports these.", NULL},
     {NULL, NULL, NULL, NULL, NULL}};
 
-static PyTypeObject Par2RepairerType = {
-    PyVarObject_HEAD_INIT(NULL, 0) "sabctools.Par2Repairer",  // tp_name
-    sizeof(Par2RepairerObject),                               // tp_basicsize
-    0,                                                        // tp_itemsize
-    (destructor)Par2Repairer_dealloc,                         // tp_dealloc
-    0,                                                        // tp_vectorcall_offset
-    0,                                                        // tp_getattr
-    0,                                                        // tp_setattr
-    0,                                                        // tp_as_async
-    0,                                                        // tp_repr
-    0,                                                        // tp_as_number
-    0,                                                        // tp_as_sequence
-    0,                                                        // tp_as_mapping
-    0,                                                        // tp_hash
-    0,                                                        // tp_call
-    0,                                                        // tp_str
-    0,                                                        // tp_getattro
-    0,                                                        // tp_setattro
-    0,                                                        // tp_as_buffer
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,                  // tp_flags
-    "Par2Repairer(parfile, extrafiles=(), basepath='', ...)",  // tp_doc
-    (traverseproc)Par2Repairer_traverse,                      // tp_traverse
-    (inquiry)Par2Repairer_clear,                              // tp_clear
-    0,                                                        // tp_richcompare
-    0,                                                        // tp_weaklistoffset
-    0,                                                        // tp_iter
-    0,                                                        // tp_iternext
-    Par2Repairer_methods,                                     // tp_methods
-    0,                                                        // tp_members
-    Par2Repairer_getset,                                      // tp_getset
-    0,                                                        // tp_base
-    0,                                                        // tp_dict
-    0,                                                        // tp_descr_get
-    0,                                                        // tp_descr_set
-    0,                                                        // tp_dictoffset
-    (initproc)Par2Repairer_init,                              // tp_init
-    PyType_GenericAlloc,                                      // tp_alloc
-    Par2Repairer_new,                                          // tp_new
-};
+static PyType_Slot Par2Repairer_slots[] = {
+    {Py_tp_dealloc, (void*)Par2Repairer_dealloc},
+    {Py_tp_doc, (void*)"Par2Repairer(parfile, extrafiles=(), basepath='', ...)"},
+    {Py_tp_traverse, (void*)Par2Repairer_traverse},
+    {Py_tp_clear, (void*)Par2Repairer_clear},
+    {Py_tp_methods, Par2Repairer_methods},
+    {Py_tp_getset, Par2Repairer_getset},
+    {Py_tp_init, (void*)Par2Repairer_init},
+    {Py_tp_new, (void*)Par2Repairer_new},
+    {0, NULL}};
+
+static PyType_Spec Par2Repairer_spec = {
+    "sabctools.Par2Repairer",
+    sizeof(Par2RepairerObject),
+    0,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_IMMUTABLETYPE,
+    Par2Repairer_slots};
+
+static PyTypeObject* Par2RepairerType = NULL;
 
 /* ------------------------------------------------------------------------- */
 
@@ -1395,7 +1385,8 @@ static int add_int_enum(PyObject* m, const char* name, PyObject* members, PyObje
 int par2_init(PyObject* m) {
     ParParSetup();
 
-    if (PyType_Ready(&Par2RepairerType) < 0)
+    Par2RepairerType = (PyTypeObject*)PyType_FromSpec(&Par2Repairer_spec);
+    if (Par2RepairerType == NULL)
         return 0;
 
     /* Mirrors libpar2.h's Result enum. */
@@ -1458,7 +1449,7 @@ int par2_init(PyObject* m) {
         return 0;
     }
 
-    if (PyModule_AddType(m, &Par2RepairerType) < 0)
+    if (PyModule_AddType(m, Par2RepairerType) < 0)
         return 0;
 
     return 1;
