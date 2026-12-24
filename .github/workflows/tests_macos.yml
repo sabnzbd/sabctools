@@ -1,0 +1,60 @@
+name: Tests macOS
+
+# Called by ci_and_build_release.yml. Tests every Python version on one runner.
+
+on:
+  workflow_call:
+    inputs:
+      wheels:
+        description: Artifact holding the wheels to test.
+        required: true
+        type: string
+
+permissions: read-all
+
+jobs:
+  test:
+    name: Every Python
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        name: Install every Python
+        with:
+          python-version: |
+            3.11
+            3.12
+            3.13
+            3.14
+            3.15
+          cache: pip
+          cache-dependency-path: pyproject.toml
+          allow-prereleases: true
+      - name: Download wheels
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: ${{ inputs.wheels }}
+          path: dist/
+      - name: Download rapidyenc header
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: rapidyenc header
+          path: extern/rapidyenc/
+      - name: Install wheel and run pytest on every Python
+        run: |
+          failed=""
+          for version in 3.11 3.12 3.13 3.14 3.15; do
+            echo "::group::Python $version"
+            venv="$RUNNER_TEMP/venv-$version"
+            "python$version" -m venv "$venv" &&
+              "$venv/bin/python" -m pip install "pip>=25.1" &&
+              "$venv/bin/python" -m pip install --group test &&
+              "$venv/bin/python" -m pip install sabctools --no-index --find-links dist &&
+              "$venv/bin/python" -c "import sabctools as s; print(s.__version__, s.simd, s.crc_simd, s.openssl_linked)" &&
+              "$venv/bin/python" -m pytest || failed="$failed $version"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::failed on Python$failed"
+            exit 1
+          fi

@@ -1,15 +1,16 @@
 name: Tests
 
-# Called once per operating system by ci_and_build_release.yml, so that each
-# wheel build can depend on just its own platform's tests. GitHub's needs: works
-# at job level and cannot name a subset of another job's matrix, so the only way
-# to gate per platform is for the tests to be separate jobs.
+# Called for Linux and Windows by ci_and_build_release.yml, once per runner image.
 
 on:
   workflow_call:
     inputs:
       os:
         description: Runner image to test on.
+        required: true
+        type: string
+      wheels:
+        description: Artifact holding the wheels to test.
         required: true
         type: string
 
@@ -33,19 +34,24 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
           allow-prereleases: true
-      - uses: ./.github/actions/msvc-ninja
-      - uses: ./.github/actions/compiler-cache
+      - name: Download wheels
+        uses: actions/download-artifact@v8.0.1
         with:
-          scope: ci
-          variant: ${{ matrix.python-version }}
-      - name: Build module and run pytest
+          name: ${{ inputs.wheels }}
+          path: dist/
+      - name: Download rapidyenc header
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: rapidyenc header
+          path: extern/rapidyenc/
+      - name: Install wheel and run pytest
         run: |
           # A floor, not an upgrade: --group needs pip 25.1. The runners ship
           # something far newer, so this is a no-op there, where --upgrade pip
           # spent eight seconds fetching and reinstalling pip on every job.
           python -m pip install "pip>=25.1"
           pip install --group test
-          pip install . -v
+          pip install sabctools --no-index --find-links dist
           python -c "import sabctools; print('Version:', sabctools.__version__);"
           python -c "import sabctools; print('SIMD:', sabctools.simd);"
           python -c "import sabctools; print('CRC SIMD:', sabctools.crc_simd);"
