@@ -89,12 +89,15 @@ typedef struct {
     std::atomic<bool> closed;
     // When the handle was last used, as a count of uses of any handle
     std::atomic<uint64_t> last_used;
+    // Operations using the handle or about to, which keep it from being closed for being idle
+    std::atomic<long> users;
     PyObject *weakreflist;
     // Write-behind writes queued or in progress for this file
     std::atomic<long> pending;
     // Decoder requests and responses streaming into this file
     std::atomic<long> streams;
-    // First failure of a write-behind write, refusing later ones until take_failed()
+    // First failure of a write-behind write, or of closing the idle file, refusing later
+    // write-behind writes until take_failed()
     std::atomic<unsigned long> async_error;
     std::atomic<bool> async_closed;
     // Offset and length of every write-behind write that failed. The lock also keeps

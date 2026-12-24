@@ -36,8 +36,8 @@ class WriteStats(TypedDict):
 def set_max_open_files(count: int) -> None:
     """Limit how many files all FileWriters together hold open, 32 by default.
 
-    Past it, the least recently used ones without a write in progress are closed, and
-    reopened by the next use. Files being written at the same time can exceed it.
+    Past it, the least recently used idle ones are closed, and reopened by the next use.
+    Files in use are not, so more can be open while that many are busy.
     """
 
 def write_stats(reset: bool = False) -> WriteStats:
@@ -605,6 +605,8 @@ class FileWriter:
 
     def flush(self) -> None:
         """Wait for queued write-behind writes to this file, raising the first that failed.
+        Also raises an error from closing the idle file, which some filesystems use to report
+        a failed write. No range is known for that one.
 
         The failure stays: every later flush() raises it again and later write-behind
         writes to the file are refused, until take_failed() is called."""

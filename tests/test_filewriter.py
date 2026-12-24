@@ -393,6 +393,57 @@ class TestIdleFiles:
         with pytest.raises(RuntimeError):
             writers[0].__init__(tmp_path / "other.bin")
 
+    def test_a_path_that_opens_the_same_writer(self, tmp_path):
+        writer = sabctools.FileWriter.__new__(sabctools.FileWriter)
+
+        class Reentrant:
+            def __fspath__(self):
+                writer.__init__(tmp_path / "inner.bin")
+                return os.fspath(tmp_path / "outer.bin")
+
+        with pytest.raises(RuntimeError):
+            writer.__init__(Reentrant())
+        assert writer.path == os.fspath(tmp_path / "inner.bin")
+        assert not is_held_open(os.fspath(tmp_path / "outer.bin"))
+        writer.close()
+        assert not is_held_open(os.fspath(tmp_path / "inner.bin"))
+
+    @pytest.mark.parametrize("convert", [os.fsencode, os.fspath, lambda path: path])
+    def test_the_path_is_always_str(self, tmp_path, convert):
+        with sabctools.FileWriter(convert(tmp_path / "path.bin")) as writer:
+            assert writer.path == os.fspath(tmp_path / "path.bin")
+
+    def test_reopening_does_not_wait_for_a_busy_file(self, tmp_path):
+        """Both are in use then, so the limit is exceeded until one is done"""
+        small = sabctools.FileWriter(tmp_path / "small.bin")
+        sabctools.set_max_open_files(1)
+        busy = sabctools.FileWriter(tmp_path / "busy.bin")
+        stop = threading.Event()
+
+        def keep_busy(data=bytes(4 * 1024 * 1024)):
+            while not stop.is_set():
+                busy.write(data, 0)
+
+        def reopen():
+            for index in range(200):
+                small.write(b"x", index)
+
+        # Several, so that one is always writing
+        writing = [threading.Thread(target=keep_busy, daemon=True) for _ in range(4)]
+        reopening = threading.Thread(target=reopen, daemon=True)
+        for thread in writing:
+            thread.start()
+        reopening.start()
+        reopening.join(20)
+        waited = reopening.is_alive()
+        stop.set()
+        for thread in [*writing, reopening]:
+            thread.join(60)
+        assert not waited, "waited for the other file"
+        assert self.held_open([small, busy]).count(True) == 1
+        small.close()
+        busy.close()
+
     def test_a_relative_path_survives_a_change_of_directory(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         writer = sabctools.FileWriter("relative.bin")

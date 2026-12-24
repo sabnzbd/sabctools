@@ -35,7 +35,7 @@ writer.close()              # idempotent, and waits for writes still in flight
 ```
 It owns its own descriptor, so nothing outside can close it while a write is in progress. On Windows the writes use `WriteFile` with an `OVERLAPPED` offset, because `os.pwrite` is not available there.
 
-At most 32 files are held open, which `sabctools.set_max_open_files(count)` changes. Past that the least recently used ones are closed while nothing writes to them, and the next write reopens them. Reopening never creates a file: when it was deleted in the meantime, the write raises `FileNotFoundError`.
+Up to 32 files are held open, which `sabctools.set_max_open_files(count)` changes. Past that the least recently used idle ones are closed. Files in use never are, so more can be open while that many are busy. The next write, `preallocate()` or `size` reopens the file. Reopening never creates a file: when it was deleted in the meantime, it raises `FileNotFoundError`.
 
 `sabctools.write_stats(reset=True)` returns totals for every write through every `FileWriter` and zeroes them, so consecutive calls carve the writes into intervals. Without `reset` it is a plain read of the totals since import — `count`, `bytes`, `nanos` spent inside the write itself, and `max_nanos` for the slowest one. Only `write()` is timed, and closing a file does not subtract what it wrote.
 

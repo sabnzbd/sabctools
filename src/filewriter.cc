@@ -28,7 +28,6 @@
 
 #if !defined(_WIN32) && !defined(__CYGWIN__)
 #include <fcntl.h>
-#include <limits.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #endif
@@ -58,7 +57,9 @@ struct OpenFiles {
     std::mutex lock;
     // Every writer whose handle is open
     std::vector<FileWriter *> writers;
-    size_t limit = FILEWRITER_MAX_OPEN;
+    // Changed under the lock, but read without it to see whether any have to be closed
+    std::atomic<size_t> count{0};
+    std::atomic<size_t> limit{FILEWRITER_MAX_OPEN};
 };
 static OpenFiles &open_files = *new OpenFiles();
 static std::atomic<uint64_t> use_count{0};
@@ -92,24 +93,29 @@ static FileHandle open_native(const NativePath &path, bool create, unsigned long
     return handle;
 }
 
-/* The path as it stays valid when the working directory changes */
-static NativePath absolute_path(const NativePath &path) {
-#if defined(_WIN32) || defined(__CYGWIN__)
-    // Left alone when absolute already: normalising would change what a \\?\ path names
-    const bool drive = path.size() > 2 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
-    if (drive || path.compare(0, 2, L"\\\\") == 0) return path;
-    DWORD size = GetFullPathNameW(path.c_str(), 0, NULL, NULL);
-    if (size == 0) return path;
-    NativePath result(size, L'\0');
-    DWORD length = GetFullPathNameW(path.c_str(), size, &result[0], NULL);
-    if (length == 0 || length >= size) return path;
-    result.resize(length);
+/*
+ * The path as it stays valid when the working directory changes. Returns a new reference,
+ * or NULL with an exception set.
+ *
+ * Joined rather than os.path.abspath(): normalising changes which file a path with ".."
+ * after a symlink names, and an absolute path has to work without a working directory.
+ */
+static PyObject *absolute_path(PyObject *path) {
+    PyObject *result = NULL;
+    PyObject *directory = NULL;
+    PyObject *os = PyImport_ImportModule("os");
+    PyObject *os_path = os ? PyObject_GetAttrString(os, "path") : NULL;
+    PyObject *is_absolute = os_path ? PyObject_CallMethod(os_path, "isabs", "O", path) : NULL;
+    if (is_absolute == Py_True) {
+        result = Py_NewRef(path);
+    } else if (is_absolute && (directory = PyObject_CallMethod(os, "getcwd", NULL))) {
+        result = PyObject_CallMethod(os_path, "join", "OO", directory, path);
+    }
+    Py_XDECREF(directory);
+    Py_XDECREF(is_absolute);
+    Py_XDECREF(os_path);
+    Py_XDECREF(os);
     return result;
-#else
-    char directory[PATH_MAX];
-    if (path.empty() || path[0] == '/' || !getcwd(directory, sizeof(directory))) return path;
-    return NativePath(directory) + "/" + path;
-#endif
 }
 
 static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), PyObject *Py_UNUSED(kwargs)) {
@@ -123,6 +129,7 @@ static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), P
     new (&self->native_path) NativePath();
     new (&self->closed) std::atomic<bool>(true);
     new (&self->last_used) std::atomic<uint64_t>(0);
+    new (&self->users) std::atomic<long>(0);
     new (&self->pending) std::atomic<long>(0);
     new (&self->streams) std::atomic<long>(0);
     new (&self->async_error) std::atomic<unsigned long>(0);
@@ -135,26 +142,34 @@ static PyObject *FileWriter_new(PyTypeObject *type, PyObject *Py_UNUSED(args), P
     return (PyObject *)self;
 }
 
-static void close_native(FileHandle handle) {
+/* Returns the error, if there is one */
+static unsigned long close_native(FileHandle handle) {
 #if defined(_WIN32) || defined(__CYGWIN__)
-    CloseHandle(handle);
+    return CloseHandle(handle) ? 0 : (unsigned long)GetLastError();
 #else
-    close(handle);
+    // Not repeated for EINTR, as the descriptor can be gone already
+    return close(handle) == 0 || errno == EINTR ? 0 : (unsigned long)errno;
 #endif
 }
 
-/*
- * Close the handle, if it is open. Requires the writer's lock exclusively, or that
- * nothing else can reach the writer. Does not touch the Python API.
- */
-static void filewriter_close_handle(FileWriter *self) {
-    // Even without a handle: close_idle may only just have let go of this writer
-    std::lock_guard<std::mutex> guard(open_files.lock);
-    if (self->handle == SABCTOOLS_INVALID_HANDLE) return;
+/* Let go of the handle, for the caller to close. Requires open_files.lock and the writer's lock exclusively. */
+static FileHandle filewriter_take_handle(FileWriter *self) {
     auto &writers = open_files.writers;
     writers.erase(std::find(writers.begin(), writers.end(), self));
-    close_native(self->handle);
-    self->handle = SABCTOOLS_INVALID_HANDLE;
+    open_files.count.store(writers.size());
+    return std::exchange(self->handle, SABCTOOLS_INVALID_HANDLE);
+}
+
+/* Close the handle, if it is open. Requires the writer's lock exclusively. Does not touch the Python API. */
+static void filewriter_close_handle(FileWriter *self) {
+    FileHandle handle;
+    {
+        // Even without a handle: close_idle may only just be letting go of this writer
+        std::lock_guard<std::mutex> guard(open_files.lock);
+        if (self->handle == SABCTOOLS_INVALID_HANDLE) return;
+        handle = filewriter_take_handle(self);
+    }
+    close_native(handle);
 }
 
 /* Take ownership of an open handle. Requires the writer's lock exclusively. */
@@ -163,69 +178,100 @@ static void filewriter_set_handle(FileWriter *self, FileHandle handle) {
     filewriter_touch(self);
     std::lock_guard<std::mutex> guard(open_files.lock);
     open_files.writers.push_back(self);
+    open_files.count.store(open_files.writers.size());
 }
 
 /*
- * Close the least recently used handles past the limit, skipping any with a write in
- * progress. Requires that the caller holds no writer's lock.
+ * Close the least recently used handles past the limit, skipping any in use. Requires
+ * that the caller holds no writer's lock.
  *
- * open_files.lock is held throughout, which keeps the writers alive: deallocating one
- * takes it too.
+ * Closing can be slow, so open_files.lock is not held for it. The writer's own lock is,
+ * which makes its next use or close() wait, and keeps it alive: deallocating it takes that
+ * lock and then open_files.lock, under which it is unlocked here.
  */
 static void close_idle() {
-    std::lock_guard<std::mutex> guard(open_files.lock);
-    auto &writers = open_files.writers;
-    if (writers.size() <= open_files.limit) return;
+    std::unique_lock<std::mutex> guard(open_files.lock);
+    while (open_files.writers.size() > open_files.limit.load()) {
+        FileWriter *idle = nullptr;
+        uint64_t idle_used = 0;
+        for (FileWriter *writer : open_files.writers) {
+            const uint64_t used = writer->last_used.load(std::memory_order_relaxed);
+            if (writer->users.load() || (idle && used >= idle_used) || !writer->lock.try_lock()) continue;
+            if (idle) idle->lock.unlock();
+            idle = writer;
+            idle_used = used;
+        }
+        if (!idle) return;
 
-    // Sorted on a copy, as last_used changes while other threads write
-    std::vector<std::pair<uint64_t, FileWriter *>> oldest;
-    for (FileWriter *writer : writers) {
-        oldest.emplace_back(writer->last_used.load(std::memory_order_relaxed), writer);
-    }
-    std::sort(oldest.begin(), oldest.end());
-
-    for (const auto &entry : oldest) {
-        if (writers.size() <= open_files.limit) return;
-        FileWriter *writer = entry.second;
-        if (!writer->lock.try_lock()) continue;
-        writers.erase(std::find(writers.begin(), writers.end(), writer));
-        close_native(writer->handle);
-        writer->handle = SABCTOOLS_INVALID_HANDLE;
-        writer->lock.unlock();
+        FileHandle handle = filewriter_take_handle(idle);
+        guard.unlock();
+        if (unsigned long error_code = close_native(handle)) {
+            // Some filesystems only report a failed write here
+            std::lock_guard<std::mutex> failed_guard(idle->failed_lock);
+            unsigned long none = 0;
+            idle->async_error.compare_exchange_strong(none, error_code, std::memory_order_relaxed);
+        }
+        guard.lock();
+        idle->lock.unlock();
     }
 }
 
 /*
- * Take the writer's lock shared with its handle open, reopening one closed for being
- * idle. Returns false, without the lock, when the writer is closed or the file cannot be
- * opened. Does not touch the Python API.
+ * Use of a writer's handle, during which it is not closed. Requires that the writer
+ * outlives it. Does not touch the Python API.
  */
-static bool filewriter_lock_open(FileWriter *self, std::shared_lock<std::shared_mutex> &guard, bool *was_closed,
-                                 unsigned long *error_code) {
-    for (;;) {
-        guard.lock();
-        if (self->handle != SABCTOOLS_INVALID_HANDLE) {
-            filewriter_touch(self);
-            return true;
-        }
-        guard.unlock();
+class HandleUse {
+public:
+    explicit HandleUse(FileWriter *writer) : writer(writer), guard(writer->lock, std::defer_lock) {
+        writer->users.fetch_add(1);
+    }
 
+    ~HandleUse() {
+        if (guard.owns_lock()) guard.unlock();
+        writer->users.fetch_sub(1);
+        // This one was skipped while in use
+        if (open_files.count.load() > open_files.limit.load()) close_idle();
+    }
+
+    HandleUse(const HandleUse &) = delete;
+    HandleUse &operator=(const HandleUse &) = delete;
+
+    /*
+     * Take the writer's lock shared with its handle open, reopening one closed for being
+     * idle. Returns false when the writer is closed or the file cannot be opened.
+     */
+    bool open(bool *was_closed, unsigned long *error_code) {
+        if (lock_open()) return true;
         {
-            std::unique_lock<std::shared_mutex> exclusive(self->lock);
-            if (self->closed.load(std::memory_order_relaxed)) {
-                *was_closed = true;
-                return false;
-            }
-            if (self->handle == SABCTOOLS_INVALID_HANDLE) {
+            std::unique_lock<std::shared_mutex> exclusive(writer->lock);
+            if (!writer->closed.load(std::memory_order_relaxed) && writer->handle == SABCTOOLS_INVALID_HANDLE) {
                 // Never created: a file gone by now was deleted, along with what was written
-                FileHandle handle = open_native(self->native_path, false, error_code);
+                FileHandle handle = open_native(writer->native_path, false, error_code);
                 if (handle == SABCTOOLS_INVALID_HANDLE) return false;
-                filewriter_set_handle(self, handle);
+                filewriter_set_handle(writer, handle);
             }
         }
         close_idle();
+        // Not closed for being idle while in use, so only close() can have come in between
+        if (lock_open()) return true;
+        *was_closed = true;
+        return false;
     }
-}
+
+private:
+    bool lock_open() {
+        guard.lock();
+        if (writer->handle != SABCTOOLS_INVALID_HANDLE) {
+            filewriter_touch(writer);
+            return true;
+        }
+        guard.unlock();
+        return false;
+    }
+
+    FileWriter *writer;
+    std::shared_lock<std::shared_mutex> guard;
+};
 
 /* Raise an error number reported by the OS. Requires the GIL. */
 static void raise_os_error(unsigned long error_code, PyObject *path) {
@@ -249,36 +295,25 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
         return -1;
     }
 
-    // Accept str, bytes or anything implementing os.PathLike
-    PyObject *fspath = PyOS_FSPath(path_obj);
-    if (!fspath) return -1;
+    // Accepts str, bytes or anything implementing os.PathLike, and always gives a str
+    PyObject *fspath = NULL;
+    if (!PyUnicode_FSDecoder(path_obj, &fspath)) return -1;
 
+    PyObject *absolute = absolute_path(fspath);
 #if defined(_WIN32) || defined(__CYGWIN__)
-    PyObject *as_str = NULL;
-    if (PyBytes_Check(fspath)) {
-        as_str = PyUnicode_DecodeFSDefaultAndSize(PyBytes_AsString(fspath), PyBytes_Size(fspath));
-        if (!as_str) {
-            Py_DECREF(fspath);
-            return -1;
-        }
-        Py_DECREF(fspath);
-        fspath = as_str;
-    }
-
-    wchar_t *wide = PyUnicode_AsWideCharString(fspath, NULL);
-    if (!wide) {
-        Py_DECREF(fspath);
-        return -1;
-    }
-
-    NativePath native_path(wide);
-    PyMem_Free(wide);
+    wchar_t *encoded = absolute ? PyUnicode_AsWideCharString(absolute, NULL) : NULL;
 #else
-    PyObject *encoded = NULL;
-    if (!PyUnicode_FSConverter(fspath, &encoded)) {
+    PyObject *encoded = absolute ? PyUnicode_EncodeFSDefault(absolute) : NULL;
+#endif
+    Py_XDECREF(absolute);
+    if (!encoded) {
         Py_DECREF(fspath);
         return -1;
     }
+#if defined(_WIN32) || defined(__CYGWIN__)
+    NativePath native_path(encoded);
+    PyMem_Free(encoded);
+#else
     NativePath native_path(PyBytes_AsString(encoded));
     Py_DECREF(encoded);
 #endif
@@ -286,7 +321,6 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
     FileHandle handle;
     unsigned long error_code = 0;
     Py_BEGIN_ALLOW_THREADS
-    native_path = absolute_path(native_path);
     handle = open_native(native_path, true, &error_code);
     Py_END_ALLOW_THREADS
 
@@ -296,16 +330,31 @@ static int FileWriter_init(FileWriter *self, PyObject *args, PyObject *kwargs) {
         return -1;
     }
 
-    Py_XDECREF(std::exchange(self->path, fspath));
+    bool already_open;
     Py_BEGIN_ALLOW_THREADS
     {
         std::unique_lock<std::shared_mutex> guard(self->lock);
-        self->native_path = std::move(native_path);
-        filewriter_set_handle(self, handle);
-        self->closed.store(false, std::memory_order_release);
+        // Again, as another call can have opened it since
+        already_open = !self->closed.load(std::memory_order_relaxed);
+        if (!already_open) {
+            self->native_path = std::move(native_path);
+            filewriter_set_handle(self, handle);
+            self->closed.store(false, std::memory_order_release);
+        }
     }
-    close_idle();
+    if (already_open) {
+        close_native(handle);
+    } else {
+        close_idle();
+    }
     Py_END_ALLOW_THREADS
+
+    if (already_open) {
+        Py_DECREF(fspath);
+        PyErr_SetString(PyExc_RuntimeError, "FileWriter is already open");
+        return -1;
+    }
+    Py_XDECREF(std::exchange(self->path, fspath));
     return 0;
 }
 
@@ -313,7 +362,10 @@ static void FileWriter_dealloc(FileWriter *self) {
     if (self->weakreflist) PyObject_ClearWeakRefs((PyObject *)self);
     Py_BEGIN_ALLOW_THREADS
     writebehind_drain(self);
-    filewriter_close_handle(self);
+    {
+        std::unique_lock<std::shared_mutex> guard(self->lock);
+        filewriter_close_handle(self);
+    }
     Py_END_ALLOW_THREADS
     Py_CLEAR(self->path);
     self->native_path.~NativePath();
@@ -341,8 +393,8 @@ Py_ssize_t filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssize
 
     // Shared: concurrent writes are allowed and are the whole point. Closing the handle
     // takes this exclusively, so it cannot be pulled away mid-write.
-    std::shared_lock<std::shared_mutex> guard(writer->lock, std::defer_lock);
-    if (!filewriter_lock_open(writer, guard, was_closed, error_code)) return 0;
+    HandleUse use(writer);
+    if (!use.open(was_closed, error_code)) return 0;
 
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 
@@ -467,9 +519,9 @@ static PyObject *FileWriter_preallocate(FileWriter *self, PyObject *arg) {
     Py_BEGIN_ALLOW_THREADS
     writebehind_drain(self);
     {
-        std::shared_lock<std::shared_mutex> guard(self->lock, std::defer_lock);
+        HandleUse use(self);
 
-        if (filewriter_lock_open(self, guard, &was_closed, &error_code)) {
+        if (use.open(&was_closed, &error_code)) {
 #if defined(_WIN32) || defined(__CYGWIN__)
             DWORD bytes_returned;
             if (!DeviceIoControl(self->handle, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &bytes_returned, NULL)) {
@@ -570,6 +622,7 @@ static PyObject *filewriter_list_failed(FileWriter *self, bool take) {
         if (take) {
             self->failed.clear();
             self->async_error.store(0, std::memory_order_relaxed);
+            self->async_closed.store(false, std::memory_order_relaxed);
         }
     }
     std::sort(ranges.begin(), ranges.end());
@@ -640,9 +693,9 @@ static PyObject *FileWriter_get_size(FileWriter *self, void *Py_UNUSED(closure))
 
     Py_BEGIN_ALLOW_THREADS
     {
-        std::shared_lock<std::shared_mutex> guard(self->lock, std::defer_lock);
+        HandleUse use(self);
 
-        if (filewriter_lock_open(self, guard, &was_closed, &error_code)) {
+        if (use.open(&was_closed, &error_code)) {
 #if defined(_WIN32) || defined(__CYGWIN__)
             LARGE_INTEGER value;
             if (GetFileSizeEx(self->handle, &value)) {
@@ -713,7 +766,7 @@ PyObject *filewriter_set_max_open(PyObject *Py_UNUSED(module), PyObject *arg) {
     Py_BEGIN_ALLOW_THREADS
     {
         std::lock_guard<std::mutex> guard(open_files.lock);
-        open_files.limit = (size_t)count;
+        open_files.limit.store((size_t)count);
     }
     close_idle();
     Py_END_ALLOW_THREADS

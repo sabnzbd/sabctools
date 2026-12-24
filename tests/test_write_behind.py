@@ -379,8 +379,10 @@ class TestErrors:
         path = tmp_path / "failing.bin"
         writer = sabctools.FileWriter(path)
         sabctools.set_max_open_files(1)
-        other = sabctools.FileWriter(tmp_path / "other.bin")
-        sabctools.set_max_open_files(32)
+        try:
+            other = sabctools.FileWriter(tmp_path / "other.bin")
+        finally:
+            sabctools.set_max_open_files(32)
         path.unlink()
 
         payload = os.urandom(1000)
@@ -407,6 +409,26 @@ class TestErrors:
         assert path.read_bytes() == bytes(500) + payload
         writer.close()
         other.close()
+
+    def test_a_failure_can_be_taken_after_close(self, tmp_path):
+        """Queued while close() waits for another write, a write may find the file closed"""
+        writer = sabctools.FileWriter(tmp_path / "closing.bin")
+        data = bytes(64 * 1024 * 1024)
+        writing = threading.Thread(target=writer.write, args=(data, 0), daemon=True)
+        writing.start()
+        while writing.is_alive() and not writer.size:
+            pass
+        closing = threading.Thread(target=writer.close, daemon=True)
+        closing.start()
+        time.sleep(0.005)
+        decoder = sabctools.Decoder(STAGING)
+        decoder.expect("article", writer)
+        feed(decoder, build_article(os.urandom(1000), begin=len(data), total=len(data) + 1000))
+        writing.join(60)
+        closing.join(60)
+        writer.take_failed()
+        writer.flush()
+        assert writer.failed_ranges() == []
 
     def test_streaming_to_more_files_than_may_be_open(self, tmp_path):
         sabctools.set_max_open_files(2)
