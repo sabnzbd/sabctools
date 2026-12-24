@@ -557,14 +557,6 @@ void filewriter_stream_end(PyObject *writer) {
     if (!writebehind_adopt(reinterpret_cast<FileWriter *>(writer))) Py_DECREF(writer);
 }
 
-/* No lock: path is set once during __init__ and only cleared in dealloc, by which
-   point nothing else can hold a reference. close() never touches it. */
-static PyObject *FileWriter_get_path(FileWriter *self, void *Py_UNUSED(closure)) {
-    if (!self->path) Py_RETURN_NONE;
-    Py_INCREF(self->path);
-    return self->path;
-}
-
 PyObject *filewriter_write_stats(PyObject *Py_UNUSED(module), PyObject *args, PyObject *kwargs) {
     static const char *keywords[] = {"reset", NULL};
     int reset = 0;
@@ -617,12 +609,12 @@ static PyGetSetDef FileWriter_getset[] = {
     {"closed", (getter)FileWriter_get_closed, NULL, PyDoc_STR("Has the file been closed"), NULL},
     {"in_use", (getter)FileWriter_get_in_use, NULL,
      PyDoc_STR("Is a Decoder request or response still streaming into this file"), NULL},
-    {"path", (getter)FileWriter_get_path, NULL, PyDoc_STR("Path the file was opened with"), NULL},
     {"size", (getter)FileWriter_get_size, NULL, PyDoc_STR("Current length of the file in bytes"), NULL},
     {NULL, NULL, NULL, NULL, NULL}
 };
 
 static PyMemberDef FileWriter_members[] = {
+    {"path", T_OBJECT, offsetof(FileWriter, path), READONLY, PyDoc_STR("Path the file was opened with")},
     {"__weaklistoffset__", T_PYSSIZET, offsetof(FileWriter, weakreflist), READONLY, NULL},
     {NULL, 0, 0, 0, NULL}
 };
