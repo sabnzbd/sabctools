@@ -14,10 +14,11 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-cmake_minimum_required(VERSION 3.16...4.0)
+cmake_minimum_required(VERSION 3.26...4.0)
 project(sabctools LANGUAGES CXX)
 
-find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
+# scikit-build-core sets these when it builds a wheel for the stable ABI
+find_package(Python REQUIRED COMPONENTS Interpreter Development.Module ${SKBUILD_SABI_COMPONENT})
 include(ExternalProject)
 
 # Use a compiler cache if one is on PATH. Worth having: the vendored tree below
@@ -383,7 +384,14 @@ set_target_properties(par2_glue PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED
 
 # Only par2's public header, which is self-contained
 target_include_directories(par2_glue PRIVATE src "${parpar_SOURCE_DIR}")
-target_link_libraries(par2_glue PRIVATE par2::par2 Python::Module)
+if(SKBUILD_SABI_VERSION)
+    string(REGEX MATCH "^([0-9]+)\\.([0-9]+)" _ "${SKBUILD_SABI_VERSION}")
+    math(EXPR LIMITED_API "(${CMAKE_MATCH_1} << 24) | (${CMAKE_MATCH_2} << 16)" OUTPUT_FORMAT HEXADECIMAL)
+    target_link_libraries(par2_glue PRIVATE par2::par2 Python::SABIModule)
+    target_compile_definitions(par2_glue PRIVATE Py_LIMITED_API=${LIMITED_API})
+else()
+    target_link_libraries(par2_glue PRIVATE par2::par2 Python::Module)
+endif()
 
 # ParPar's headers change with these, so they have to match its build
 target_compile_definitions(par2_glue PRIVATE PARPAR_ENABLE_HASHER_MD5CRC PARPAR_INVERT_SUPPORT PARPAR_SLIM_GF16)
@@ -402,7 +410,11 @@ endif()
 # ---------------------------------------------------------------------------
 # The extension
 # ---------------------------------------------------------------------------
-python_add_library(sabctools MODULE WITH_SOABI
+set(SABCTOOLS_SABI "")
+if(SKBUILD_SABI_VERSION)
+    set(SABCTOOLS_SABI USE_SABI ${SKBUILD_SABI_VERSION})
+endif()
+python_add_library(sabctools MODULE ${SABCTOOLS_SABI} WITH_SOABI
     src/sabctools.cc
     src/yenc.cc
     src/crc32.cc
