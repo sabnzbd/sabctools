@@ -1165,56 +1165,26 @@ static PyObject* get_last_error(Par2RepairerObject* self, void*) {
                          "filename", name_to_python(error.filename));
 }
 
-static PyObject* get_callback(PyObject* callback) {
-    if (callback == NULL)
+template <PyObject* Par2RepairerObject::*Slot>
+static PyObject* get_callback(Par2RepairerObject* self, void*) {
+    if (self->*Slot == NULL)
         Py_RETURN_NONE;
-    Py_INCREF(callback);
-    return callback;
+    return Py_NewRef(self->*Slot);
 }
 
-static int set_callback(PyObject** slot, PyObject* value, const char* name) {
+/* The closure is the property's name */
+template <PyObject* Par2RepairerObject::*Slot>
+static int set_callback(Par2RepairerObject* self, PyObject* value, void* name) {
     if (value == NULL || value == Py_None) {
-        Py_CLEAR(*slot);
+        Py_CLEAR(self->*Slot);
         return 0;
     }
     if (!PyCallable_Check(value)) {
-        PyErr_Format(PyExc_TypeError, "%s must be callable or None", name);
+        PyErr_Format(PyExc_TypeError, "%s must be callable or None", (const char*)name);
         return -1;
     }
-    Py_XDECREF(std::exchange(*slot, Py_NewRef(value)));
+    Py_XDECREF(std::exchange(self->*Slot, Py_NewRef(value)));
     return 0;
-}
-
-static PyObject* get_progress_callback(Par2RepairerObject* self, void*) {
-    return get_callback(self->progress_callback);
-}
-
-static int set_progress_callback(Par2RepairerObject* self, PyObject* value, void*) {
-    return set_callback(&self->progress_callback, value, "progress_callback");
-}
-
-static PyObject* get_file_done_callback(Par2RepairerObject* self, void*) {
-    return get_callback(self->file_done_callback);
-}
-
-static int set_file_done_callback(Par2RepairerObject* self, PyObject* value, void*) {
-    return set_callback(&self->file_done_callback, value, "file_done_callback");
-}
-
-static PyObject* get_error_callback(Par2RepairerObject* self, void*) {
-    return get_callback(self->error_callback);
-}
-
-static int set_error_callback(Par2RepairerObject* self, PyObject* value, void*) {
-    return set_callback(&self->error_callback, value, "error_callback");
-}
-
-static PyObject* get_warning_callback(Par2RepairerObject* self, void*) {
-    return get_callback(self->warning_callback);
-}
-
-static int set_warning_callback(Par2RepairerObject* self, PyObject* value, void*) {
-    return set_callback(&self->warning_callback, value, "warning_callback");
 }
 
 static PyGetSetDef Par2Repairer_getset[] = {
@@ -1265,18 +1235,22 @@ static PyGetSetDef Par2Repairer_getset[] = {
     {"last_error", (getter)get_last_error, NULL,
      "Why the last call failed as {code, message, filename}, or None if it did not.",
      NULL},
-    {"progress_callback", (getter)get_progress_callback, (setter)set_progress_callback,
-     "Callable invoked as (stage, filename, percent), or None.", NULL},
-    {"file_done_callback", (getter)get_file_done_callback, (setter)set_file_done_callback,
+    {"progress_callback", (getter)get_callback<&Par2RepairerObject::progress_callback>,
+     (setter)set_callback<&Par2RepairerObject::progress_callback>,
+     "Callable invoked as (stage, filename, percent), or None.", (void*)"progress_callback"},
+    {"file_done_callback", (getter)get_callback<&Par2RepairerObject::file_done_callback>,
+     (setter)set_callback<&Par2RepairerObject::file_done_callback>,
      "Callable invoked as (filename, blocks_found, blocks_total) once per file,\n"
      "or None. blocks_found > 0 means that file contributed data to the repair;\n"
-     "both counts are 0 for a par2 file.", NULL},
-    {"error_callback", (getter)get_error_callback, (setter)set_error_callback,
+     "both counts are 0 for a par2 file.", (void*)"file_done_callback"},
+    {"error_callback", (getter)get_callback<&Par2RepairerObject::error_callback>,
+     (setter)set_callback<&Par2RepairerObject::error_callback>,
      "Callable invoked as (code, message, filename) once per error, or None.\n"
-     "code is a Par2ErrorCode. The operation may still succeed.", NULL},
-    {"warning_callback", (getter)get_warning_callback, (setter)set_warning_callback,
+     "code is a Par2ErrorCode. The operation may still succeed.", (void*)"error_callback"},
+    {"warning_callback", (getter)get_callback<&Par2RepairerObject::warning_callback>,
+     (setter)set_callback<&Par2RepairerObject::warning_callback>,
      "Callable invoked as (code, message, filename) once per warning, or None.\n"
-     "code is a Par2WarningCode. Nothing else reports these.", NULL},
+     "code is a Par2WarningCode. Nothing else reports these.", (void*)"warning_callback"},
     {NULL, NULL, NULL, NULL, NULL}};
 
 static PyType_Slot Par2Repairer_slots[] = {
