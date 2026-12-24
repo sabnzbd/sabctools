@@ -703,11 +703,8 @@ static void NNTPResponse_flush_sink_nogil(Decoder *owner, NNTPResponse *instance
 
     FileWriter *writer = reinterpret_cast<FileWriter *>(instance->sink);
     if (owner->staging_pooled) {
-        failure.code = writer->async_error.load(std::memory_order_relaxed);
-        failure.closed = writer->async_closed.load(std::memory_order_relaxed) ||
-                         (!failure.code && filewriter_is_closed(writer));
+        failure = writebehind_submit(writer, owner->staging, length, instance->sink_offset);
         if (!failure) {
-            writebehind_submit(writer, owner->staging, length, instance->sink_offset);
             owner->staging = nullptr;
             owner->staging_size = 0;
             owner->staging_pooled = false;

@@ -122,14 +122,9 @@ void writer_thread() {
         }
 
         const FileFailure failure = filewriter_write_raw(job.writer, job.buffer, job.length, job.offset);
-        if (failure.closed) {
-            job.writer->async_closed.store(true, std::memory_order_relaxed);
-        } else if (failure) {
-            unsigned long none = 0;
-            job.writer->async_error.compare_exchange_strong(none, failure.code, std::memory_order_relaxed);
-        }
         if (failure) {
             std::lock_guard<std::mutex> guard(job.writer->failed_lock);
+            if (!job.writer->failure) job.writer->failure = failure;
             job.writer->failed.emplace_back(job.offset, job.length);
         }
 
@@ -218,7 +213,15 @@ PyObject *writebehind_trim(PyObject *Py_UNUSED(module), PyObject *Py_UNUSED(igno
     Py_RETURN_NONE;
 }
 
-void writebehind_submit(FileWriter *writer, char *buffer, Py_ssize_t length, long long offset) {
+FileFailure writebehind_submit(FileWriter *writer, char *buffer, Py_ssize_t length, long long offset) {
+    FileFailure refused;
+    {
+        std::lock_guard<std::mutex> guard(writer->failed_lock);
+        refused = writer->failure;
+    }
+    if (!refused) refused.closed = filewriter_is_closed(writer);
+    if (refused) return refused;
+
     writer->pending.fetch_add(1, std::memory_order_relaxed);
     const long long end = offset + length;
     {
@@ -228,6 +231,7 @@ void writebehind_submit(FileWriter *writer, char *buffer, Py_ssize_t length, lon
         jobs.push_back(Job{writer, buffer, length, offset});
     }
     job_ready.notify_one();
+    return refused;
 }
 
 void writebehind_wait_overlapping(FileWriter *writer, long long begin, long long end) {
