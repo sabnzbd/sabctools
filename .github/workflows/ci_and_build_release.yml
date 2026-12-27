@@ -1,7 +1,8 @@
 name: Tests and build wheels
 
 on: [push, pull_request]
-permissions: read-all
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,11 +39,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest ]
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - windows-latest
+          - windows-11-arm
+          # Depot is only available in our own repository, and releases are built by GitHub only
+          - ${{ github.repository == 'sabnzbd/sabctools' && !startsWith(github.ref, 'refs/tags/') && 'depot-macos-latest' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/msvc-ninja
       - uses: ./.github/actions/compiler-cache
+        # Releases do not use objects compiled by earlier, possibly external, runners
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           scope: wheels
           containers: ${{ runner.os == 'Linux' }}
