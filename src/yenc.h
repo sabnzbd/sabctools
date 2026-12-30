@@ -115,7 +115,7 @@ typedef struct {
 	PyObject* sink;    // FileWriter to stream into, or NULL to build a bytearray
 	long long block_size; // split the CRC at multiples of this, 0 for none
 	long long max_end;    // offset a streamed body may not pass, 0 for none
-	Py_ssize_t part;      // the =ybegin part= the article must carry, 0 for any
+	long long part;       // the =ybegin part= the article must carry, 0 for any
 } PendingRequest;
 
 typedef struct {
@@ -137,7 +137,7 @@ typedef struct {
 	long long file_size;
 	Py_ssize_t part;
 	// The part given to expect(), 0 for any
-	Py_ssize_t expected_part;
+	long long expected_part;
 	long long part_begin;
 	long long part_end;
 	long long part_size;

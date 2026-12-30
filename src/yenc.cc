@@ -1796,6 +1796,19 @@ static PyObject* Decoder_recv(Decoder *self, PyObject *sock)
     return PyLong_FromSsize_t(total);
 }
 
+/* Read an argument that is None or not negative. False with an exception set when it is neither */
+static bool parse_optional_size(PyObject* arg, const char* name, long long& value)
+{
+    if (arg == Py_None) return true;
+    value = PyLong_AsLongLong(arg);
+    if (value == -1 && PyErr_Occurred()) return false;
+    if (value < 0) {
+        PyErr_Format(PyExc_ValueError, "%s must not be negative", name);
+        return false;
+    }
+    return true;
+}
+
 /*
  * Record that a request has gone out, so its response can be paired with it.
  *
@@ -1825,38 +1838,12 @@ static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O$OOO:expect", (char**)kwlist, &context, &sink, &block_size_arg, &max_end_arg, &part_arg))
         return NULL;
 
-    // None, like 0, means no split
-    long long block_size = 0;
-    if (block_size_arg != Py_None) {
-        block_size = PyLong_AsLongLong(block_size_arg);
-        if (block_size == -1 && PyErr_Occurred()) return NULL;
-        if (block_size < 0) {
-            PyErr_SetString(PyExc_ValueError, "block_size must not be negative");
-            return NULL;
-        }
-    }
-
-    // None, like 0, means no bound
-    long long max_end = 0;
-    if (max_end_arg != Py_None) {
-        max_end = PyLong_AsLongLong(max_end_arg);
-        if (max_end == -1 && PyErr_Occurred()) return NULL;
-        if (max_end < 0) {
-            PyErr_SetString(PyExc_ValueError, "max_end must not be negative");
-            return NULL;
-        }
-    }
-
-    // None, like 0, means any part
-    Py_ssize_t part = 0;
-    if (part_arg != Py_None) {
-        part = PyLong_AsSsize_t(part_arg);
-        if (part == -1 && PyErr_Occurred()) return NULL;
-        if (part < 0) {
-            PyErr_SetString(PyExc_ValueError, "part must not be negative");
-            return NULL;
-        }
-    }
+    // None, like 0, means unused
+    long long block_size = 0, max_end = 0, part = 0;
+    if (!parse_optional_size(block_size_arg, "block_size", block_size)
+        || !parse_optional_size(max_end_arg, "max_end", max_end)
+        || !parse_optional_size(part_arg, "part", part))
+        return NULL;
 
     if (sink == Py_None) sink = nullptr;
 
