@@ -1267,12 +1267,13 @@ static Py_ssize_t NNTPResponse_decode_buffer(Decoder *owner, NNTPResponse *insta
                     // Where the body belongs, straight from its headers. One ending past
                     // max_end does not fit the file, a streamed one without valid
                     // =ypart offsets has nowhere to go, and another part is not the
-                    // article that was asked for
+                    // article that was asked for, unless its file has the expected size
                     instance->body_started = true;
                     instance->sink_offset = instance->part_begin;
                     instance->unplaced = (instance->max_end > 0 && instance->part_end > instance->max_end) ||
                                          (instance->sink && instance->has_part && instance->part_size == 0) ||
-                                         (instance->expected_part > 0 && instance->part > 0 && instance->part != instance->expected_part);
+                                         (instance->expected_part > 0 && instance->part > 0 && instance->part != instance->expected_part &&
+                                          (instance->expected_size == 0 || instance->file_size != instance->expected_size));
                     owner->hashing16k = instance->sink && !instance->unplaced && instance->part_begin == 0;
                     if (owner->hashing16k) {
                         hash16k_reset(&owner->hash16k);
@@ -1620,6 +1621,7 @@ Py_ssize_t Decoder_decode(Decoder *self, const char* data, const Py_ssize_t size
             instance->block_size = request.block_size;
             instance->max_end = request.max_end;
             instance->expected_part = request.part;
+            instance->expected_size = request.size;
         }
         // Defensive, and deliberately so. A response that ran to the end of its body
         // has already flushed, so this is normally a no-op - but tp_clear drops a
@@ -1820,7 +1822,8 @@ static bool parse_optional_size(PyObject* arg, const char* name, long long& valu
  * ``max_end`` bounds every body to the file: when the =ypart range ends beyond it, the
  * body is discarded, and no body keeps bytes past it or past its own range, on either
  * write path. None or 0 means no bound. ``part`` discards a body whose =ybegin part= is
- * another one. Everything after ``sink`` is keyword-only.
+ * another one, unless its =ybegin size= is ``size``. Everything after ``sink`` is
+ * keyword-only.
  *
  * Calls must be in the order the requests were sent. Nothing here can check that, but
  * keeping the queue on this side means it cannot drift against the responses the way
@@ -1828,21 +1831,23 @@ static bool parse_optional_size(PyObject* arg, const char* name, long long& valu
  */
 static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
 {
-    static const char* kwlist[] = {"context", "sink", "block_size", "max_end", "part", NULL};
+    static const char* kwlist[] = {"context", "sink", "block_size", "max_end", "part", "size", NULL};
     PyObject* context = nullptr;
     PyObject* sink = nullptr;
     PyObject* block_size_arg = Py_None;
     PyObject* max_end_arg = Py_None;
     PyObject* part_arg = Py_None;
+    PyObject* size_arg = Py_None;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O$OOO:expect", (char**)kwlist, &context, &sink, &block_size_arg, &max_end_arg, &part_arg))
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|O$OOOO:expect", (char**)kwlist, &context, &sink, &block_size_arg, &max_end_arg, &part_arg, &size_arg))
         return NULL;
 
     // None, like 0, means unused
-    long long block_size = 0, max_end = 0, part = 0;
+    long long block_size = 0, max_end = 0, part = 0, size = 0;
     if (!parse_optional_size(block_size_arg, "block_size", block_size)
         || !parse_optional_size(max_end_arg, "max_end", max_end)
-        || !parse_optional_size(part_arg, "part", part))
+        || !parse_optional_size(part_arg, "part", part)
+        || !parse_optional_size(size_arg, "size", size))
         return NULL;
 
     if (sink == Py_None) sink = nullptr;
@@ -1860,6 +1865,7 @@ static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
     request.block_size = block_size;
     request.max_end = max_end;
     request.part = part;
+    request.size = size;
     Py_XINCREF(request.context);
     filewriter_stream_begin(request.sink);
     self->pending.push_back(request);
@@ -1943,7 +1949,7 @@ static PyMethodDef Decoder_methods[] = {
     {"recv", (PyCFunction)Decoder_recv, METH_O,
      PyDoc_STR("recv(sock)\n\nRead what a non-blocking socket has ready, up to the free space, and process it.")},
     {"expect", (PyCFunction)(void (*)(void))Decoder_expect, METH_VARARGS | METH_KEYWORDS,
-     PyDoc_STR("expect(context, sink=None, *, block_size=None, max_end=None, part=None)\n\nRecord a sent request and how its response should be handled.")},
+     PyDoc_STR("expect(context, sink=None, *, block_size=None, max_end=None, part=None, size=None)\n\nRecord a sent request and how its response should be handled.")},
     {"clear_expected", (PyCFunction)Decoder_clear_expected, METH_NOARGS,
      PyDoc_STR("clear_expected()\n\nForget every pending request.")},
     {NULL}

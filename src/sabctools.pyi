@@ -505,6 +505,7 @@ class Decoder:
         block_size: Optional[int] = None,
         max_end: Optional[int] = None,
         part: Optional[int] = None,
+        size: Optional[int] = None,
     ) -> None:
         """Record that a request has been sent, so its response can be paired with it.
 
@@ -525,7 +526,7 @@ class Decoder:
         same response, and a streamed body with invalid =ypart offsets keep nothing, and
         `crc` is then None.
 
-        `block_size`, `max_end` and `part` are keyword-only, and None or 0 means unused.
+        Everything after `sink` is keyword-only, and None or 0 means unused.
 
         `block_size`: `block_crcs` holds the CRC of each piece of the body between
         multiples of it, counted from the start of the file.
@@ -534,6 +535,9 @@ class Decoder:
         data.
 
         `part`: the =ybegin part the article must carry. One without a part is not checked.
+
+        `size`: the =ybegin size that excuses another part, as the article is then of the
+        same file. Unused without `part`.
         """
 
     def clear_expected(self) -> None:

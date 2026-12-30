@@ -116,6 +116,7 @@ typedef struct {
 	long long block_size; // split the CRC at multiples of this, 0 for none
 	long long max_end;    // offset a streamed body may not pass, 0 for none
 	long long part;       // the =ybegin part= the article must carry, 0 for any
+	long long size;       // the =ybegin size= that excuses another part, 0 for none
 } PendingRequest;
 
 typedef struct {
@@ -136,8 +137,9 @@ typedef struct {
 	PyObject* file_name;
 	long long file_size;
 	Py_ssize_t part;
-	// The part given to expect(), 0 for any
+	// The part and size given to expect(), 0 for any
 	long long expected_part;
+	long long expected_size;
 	long long part_begin;
 	long long part_end;
 	long long part_size;
