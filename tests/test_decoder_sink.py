@@ -212,12 +212,12 @@ class TestSinkBounds:
         assert response.crc is not None
         assert open(target.path, "rb").read()[900:] == b"x" * 100
 
-    @pytest.mark.parametrize("argument", ["block_size", "max_end", "part"])
+    @pytest.mark.parametrize("argument", ["block_size", "max_end", "part", "size"])
     def test_negative_sizes_are_rejected(self, argument):
         with pytest.raises(ValueError):
             sabctools.Decoder(4096).expect("ctx", None, **{argument: -1})
 
-    @pytest.mark.parametrize("argument", ["block_size", "max_end", "part"])
+    @pytest.mark.parametrize("argument", ["block_size", "max_end", "part", "size"])
     def test_sizes_must_be_an_int_or_none(self, argument):
         with pytest.raises(TypeError):
             sabctools.Decoder(4096).expect("ctx", None, **{argument: "1000"})
@@ -983,6 +983,28 @@ class TestExpectedPart:
             assert os.path.getsize(target.path) == 4096 * 2
         else:
             assert good.data == self.payload
+
+    @pytest.mark.parametrize("streamed", [True, False])
+    @pytest.mark.parametrize("size, kept", [(40960, True), (40961, False), (None, False), (0, False)])
+    def test_another_part_is_kept_with_the_expected_size(self, tmp_path, size, kept, streamed):
+        target = sabctools.FileWriter(str(tmp_path / "target.bin")) if streamed else None
+        decoder = sabctools.Decoder(1 << 20)
+        decoder.expect("renumbered", target, part=2, size=size)
+        decoder.expect("matching", target, part=2, size=size)
+        wire = build_article(self.payload, begin=8192, total=40960, part=3)
+        wire += build_article(self.payload, begin=4096, total=1 << 30, part=2)
+        renumbered, matching = feed(decoder, wire)
+        if target:
+            target.close()
+
+        assert (renumbered.crc is not None) is kept
+        assert renumbered.bytes_decoded == (4096 if kept else 0)
+        assert matching.crc == zlib.crc32(self.payload)
+
+    def test_a_size_without_a_part_is_unused(self):
+        decoder = sabctools.Decoder(1 << 20)
+        decoder.expect("article", size=1)
+        assert feed(decoder, build_article(self.payload, part=9))[0].crc is not None
 
     @pytest.mark.parametrize("part", [None, 0])
     def test_without_a_part_nothing_is_checked(self, part):
