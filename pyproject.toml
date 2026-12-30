@@ -34,7 +34,6 @@ Issues = "https://github.com/sabnzbd/sabctools/issues"
 [dependency-groups]
 test = [
     "pytest",
-    "chardet",
     "portend"
 ]
 

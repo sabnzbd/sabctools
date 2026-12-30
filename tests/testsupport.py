@@ -25,7 +25,6 @@ from typing import Optional
 from io import BytesIO
 import binascii
 
-import chardet
 import sabctools
 
 
@@ -33,7 +32,6 @@ def correct_unknown_encoding(str_or_bytes_in: str | bytes) -> str:
     """Files created on Windows but unpacked/repaired on
     linux can result in invalid filenames. Try to fix this
     encoding by going to bytes and then back to unicode again.
-    Last resort we use chardet package
     """
     # If already string, back to bytes
     if not isinstance(str_or_bytes_in, bytes):
@@ -43,12 +41,8 @@ def correct_unknown_encoding(str_or_bytes_in: str | bytes) -> str:
     try:
         return str_or_bytes_in.decode("utf-8")
     except UnicodeDecodeError:
-        try:
-            # Try using 8-bit ASCII, if came from Windows
-            return str_or_bytes_in.decode("ISO-8859-1")
-        except ValueError:
-            # Last resort we use the slow chardet package
-            return str_or_bytes_in.decode(chardet.detect(str_or_bytes_in)["encoding"])
+        # Use 8-bit ASCII, if came from Windows. This can decode any byte, so it never fails
+        return str_or_bytes_in.decode("ISO-8859-1")
 
 
 def read_plain_yenc_file(filename: str) -> bytearray:
