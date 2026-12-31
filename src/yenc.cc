@@ -865,7 +865,7 @@ static bool NNTPResponse_decode_yenc_sink(Decoder *owner, NNTPResponse *instance
     }
     // The body is over, so whatever is still staged has to go out now. Leaving it
     // would lose the tail of the article: the buffer belongs to the connection, and
-    // the next response resets it.
+    // the end of the response resets it.
     //
     // A pooled buffer goes out at the end of every call, so no decoder holds one between reads.
     if (!instance->body || owner->staging_pooled) {
@@ -1466,12 +1466,13 @@ static PyObject* Decoder_iter(Decoder *self)
 
 static PyObject* Decoder_iternext(Decoder *self)
 {
-    if (self->deque.empty()) {
+    if (self->finished == 0) {
         return NULL;
     }
 
     NNTPResponse* item = self->deque.front();
     self->deque.pop_front();
+    self->finished--;
 
     // Transfer ownership from deque to Python.
     return reinterpret_cast<PyObject*>(item);
@@ -1513,7 +1514,6 @@ static PyObject* Decoder_new(PyTypeObject* type, PyObject* args, PyObject* kwds)
     if (!self) return NULL;
 
     new (&self->deque) std::deque<NNTPResponse*>();
-    new (&self->pending) std::deque<PendingRequest>();
 
     return reinterpret_cast<PyObject *>(self);
 }
@@ -1523,21 +1523,7 @@ static int Decoder_traverse(Decoder *self, visitproc visit, void* arg)
     Py_VISIT(Py_TYPE((PyObject*)self));
     for (NNTPResponse* item : self->deque)
         Py_VISIT(item);
-    Py_VISIT(self->response);
-    for (PendingRequest& request : self->pending) {
-        Py_VISIT(request.context);
-        Py_VISIT(request.sink);
-    }
     return 0;
-}
-
-static void Decoder_drop_pending(Decoder *self)
-{
-    for (PendingRequest& request : self->pending) {
-        Py_XDECREF(request.context);
-        filewriter_stream_end(request.sink);
-    }
-    self->pending.clear();
 }
 
 static int Decoder_clear(Decoder *self)
@@ -1545,8 +1531,8 @@ static int Decoder_clear(Decoder *self)
     for (NNTPResponse* item : self->deque)
         Py_XDECREF((PyObject*)item);
     self->deque.clear();
-    Py_CLEAR(self->response);
-    Decoder_drop_pending(self);
+    self->finished = 0;
+    self->staging_used = 0;
     return 0;
 }
 
@@ -1555,7 +1541,6 @@ static void Decoder_dealloc(Decoder *self)
     PyObject_GC_UnTrack(self);
     Decoder_clear(self);
     self->deque.~deque();
-    self->pending.~deque();
     free(self->data);
     if (self->staging_pooled) {
         writebehind_release(self->staging);
@@ -1570,17 +1555,17 @@ static void Decoder_dealloc(Decoder *self)
 /**
  * Boolean protocol implementation for Decoder.
  *
- * Returns true if there are any queued NNTPResponse objects in the
+ * Returns true if there are any finished NNTPResponse objects in the
  * internal deque, and false otherwise. This allows Decoder instances
  * to be used in boolean contexts (e.g. if decoder:) in the same way
  * as other Python collection types.
  *
  * @param self Decoder instance whose truth value is being queried.
- * @return 1 if the internal deque is non-empty, 0 otherwise.
+ * @return 1 if a response is finished, 0 otherwise.
  */
 static int Decoder_nb_bool(Decoder *self)
 {
-    if (!self->deque.empty()) {
+    if (self->finished > 0) {
         return 1;
     }
 
@@ -1590,48 +1575,28 @@ static int Decoder_nb_bool(Decoder *self)
 /**
  * Sequence protocol length implementation for Decoder.
  *
- * Reports the number of queued NNTPResponse objects currently stored
+ * Reports the number of finished NNTPResponse objects currently stored
  * in the internal deque, making len(decoder) behave like other Python
  * collection types that expose their logical size via __len__.
  *
  * @param self Decoder instance whose length is being queried.
- * @return Number of queued NNTPResponse objects as a Py_ssize_t.
+ * @return Number of finished NNTPResponse objects as a Py_ssize_t.
  */
 static Py_ssize_t Decoder_len(Decoder *self)
 {
-    return static_cast<Py_ssize_t>(self->deque.size());
+    return static_cast<Py_ssize_t>(self->finished);
 }
 
 Py_ssize_t Decoder_decode(Decoder *self, const char* data, const Py_ssize_t size) {
-    auto instance = self->response;
-    if (!instance) {
-        instance = reinterpret_cast<NNTPResponse *>(PyObject_CallObject(reinterpret_cast<PyObject *>(NNTPResponseType), NULL));
+    if (self->deque.size() == self->finished) {
+        // Nothing was expected, which leaves context and sink unset
+        auto instance = reinterpret_cast<NNTPResponse *>(PyObject_CallObject(reinterpret_cast<PyObject *>(NNTPResponseType), NULL));
         if (!instance) return -1;
-        self->response = instance;
-
-        // Responses come back in the order the requests went out, so the front of the
-        // queue belongs to this one. Absent when the caller never used expect(), which
-        // leaves context and sink unset and decoding unchanged.
-        if (!self->pending.empty()) {
-            PendingRequest request = self->pending.front();
-            self->pending.pop_front();
-            // References are transferred from the queue
-            instance->context = request.context;
-            instance->sink = request.sink;
-            instance->block_size = request.block_size;
-            instance->max_end = request.max_end;
-            instance->expected_part = request.part;
-            instance->expected_size = request.size;
-        }
-        // Defensive, and deliberately so. A response that ran to the end of its body
-        // has already flushed, so this is normally a no-op - but tp_clear drops a
-        // part-decoded response without one, and carrying those bytes into the next
-        // article would write them at the next article's offset. Silent corruption
-        // that only par2 would notice, for the sake of one store.
-        self->staging_used = 0;
+        // Ahead of any request added during the allocation
+        self->deque.insert(self->deque.begin() + self->finished, instance);
     }
 
-    return NNTPResponse_decode_buffer(self, instance, data, size);
+    return NNTPResponse_decode_buffer(self, self->deque[self->finished], data, size);
 }
 
 /*
@@ -1643,8 +1608,8 @@ Py_ssize_t Decoder_decode(Decoder *self, const char* data, const Py_ssize_t size
  *
  * The method consumes up to ``length`` bytes starting at the current
  * ``self->position`` from the internal buffer, feeding them into the NNTP
- * state machine and yEnc/UU decoders. Completed NNTPResponse objects are
- * queued on the decoder and can be retrieved by iterating the Decoder.
+ * state machine and yEnc/UU decoders. Completed NNTPResponse objects can be
+ * retrieved by iterating the Decoder.
  *
  * @param self Decoder instance whose internal buffer has been filled
  * @param length How many bytes of newly available data to process
@@ -1672,24 +1637,25 @@ static bool Decoder_process_length(Decoder *self, Py_ssize_t length)
         );
         if (read == -1) return false;
 
+        NNTPResponse* response = self->deque[self->finished];
         self->consumed += read;
-        self->response->bytes_read += read;
+        response->bytes_read += read;
 
         const Py_ssize_t unprocessed = self->position - self->consumed;
 
         // Case 1: EOF for the current decoder
-        if (self->response->eof) {
-            if (self->response->bytes_decoded && self->response->data) {
+        if (response->eof) {
+            if (response->bytes_decoded && response->data) {
                 // Adjust the Python-size of the bytearray-object
                 // This will only do a real resize if the data shrunk by half, so never in our case!
                 // Resizing a bytes object always does a real resize, so more costly
-                PyByteArray_Resize(self->response->data, self->response->bytes_decoded);
+                PyByteArray_Resize(response->data, response->bytes_decoded);
             }
 
-            // Push completed decoder
-            NNTPResponse_release_sink(self->response);
-            self->deque.push_back(self->response);
-            self->response = nullptr;
+            NNTPResponse_release_sink(response);
+            // No staged bytes carry over into the file of the next response
+            self->staging_used = 0;
+            self->finished++;
 
             // More data to consume which may result in another EOF
             if (unprocessed > 0) {
@@ -1859,39 +1825,27 @@ static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
         return NULL;
     }
 
-    PendingRequest request;
-    request.context = context;
-    request.sink = sink;
-    request.block_size = block_size;
-    request.max_end = max_end;
-    request.part = part;
-    request.size = size;
-    Py_XINCREF(request.context);
-    filewriter_stream_begin(request.sink);
-    self->pending.push_back(request);
+    auto response = reinterpret_cast<NNTPResponse *>(PyObject_CallObject(reinterpret_cast<PyObject *>(NNTPResponseType), NULL));
+    if (!response) return NULL;
+    filewriter_stream_begin(sink);
+    response->context = Py_NewRef(context);
+    response->sink = sink;
+    response->block_size = block_size;
+    response->max_end = max_end;
+    response->expected_part = part;
+    response->expected_size = size;
+    self->deque.push_back(response);
 
     Py_RETURN_NONE;
 }
 
 /*
- * Requests whose responses have not been handed to the caller yet.
- *
- * Counts three things, because a request stays in flight until its response has been
- * delivered: responses finished but not yet iterated, the one currently arriving, and
- * requests with nothing received at all. The middle one matters - the pending entry is
- * taken as soon as the first byte of a response shows up, so counting only untouched
- * requests reports a pipelined connection as idle while it is still receiving, and the
- * caller stops reading from it.
+ * Requests whose responses have not been handed to the caller yet: finished but not
+ * iterated, the one arriving, and those with nothing received at all.
  */
-static Py_ssize_t Decoder_in_flight(Decoder *self)
-{
-    return static_cast<Py_ssize_t>(self->deque.size()) + (self->response ? 1 : 0) +
-           static_cast<Py_ssize_t>(self->pending.size());
-}
-
 static PyObject* Decoder_get_expected(Decoder *self, void* closure)
 {
-    return PyLong_FromSsize_t(Decoder_in_flight(self));
+    return PyLong_FromSize_t(self->deque.size());
 }
 
 /*
@@ -1904,25 +1858,12 @@ static PyObject* Decoder_get_expected(Decoder *self, void* closure)
  */
 static PyObject* Decoder_get_pending(Decoder *self, void* closure)
 {
-    PyObject* result = PyTuple_New(Decoder_in_flight(self));
+    PyObject* result = PyTuple_New(static_cast<Py_ssize_t>(self->deque.size()));
     if (!result) return NULL;
 
     Py_ssize_t index = 0;
-
-    // Oldest first: finished but not yet collected, then the one arriving now, then
-    // those still waiting on their first byte
     for (NNTPResponse* item : self->deque) {
         PyObject* context = item->context ? item->context : Py_None;
-        Py_INCREF(context);
-        PyTuple_SetItem(result, index++, context);
-    }
-    if (self->response) {
-        PyObject* context = self->response->context ? self->response->context : Py_None;
-        Py_INCREF(context);
-        PyTuple_SetItem(result, index++, context);
-    }
-    for (PendingRequest& request : self->pending) {
-        PyObject* context = request.context ? request.context : Py_None;
         Py_INCREF(context);
         PyTuple_SetItem(result, index++, context);
     }
