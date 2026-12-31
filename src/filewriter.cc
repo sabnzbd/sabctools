@@ -21,8 +21,6 @@
 
 #include <errno.h>
 #include <structmember.h>
-// memset, for zeroing the OVERLAPPED on Windows
-#include <string.h>
 #include <algorithm>
 #include <chrono>
 
@@ -201,12 +199,10 @@ FileFailure filewriter_write_raw(FileWriter *writer, const char *buffer, Py_ssiz
         // WriteFile with an OVERLAPPED offset writes positionally even on a handle not
         // opened for overlapped I/O. It shifts the file pointer, which nothing here
         // reads, so no lock is needed to keep writes apart.
-        OVERLAPPED overlapped;
-        memset(&overlapped, 0, sizeof(overlapped));
-        ULARGE_INTEGER position;
-        position.QuadPart = (ULONGLONG)(offset + written_total);
-        overlapped.Offset = position.LowPart;
-        overlapped.OffsetHigh = position.HighPart;
+        OVERLAPPED overlapped{};
+        const ULONGLONG position = offset + written_total;
+        overlapped.Offset = static_cast<DWORD>(position);
+        overlapped.OffsetHigh = static_cast<DWORD>(position >> 32);
 
         DWORD written = 0;
         if (!WriteFile(writer->handle, buffer + written_total, (DWORD)remaining, &written, &overlapped)) {
