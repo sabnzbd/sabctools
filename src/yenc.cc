@@ -1873,13 +1873,6 @@ static PyObject* Decoder_expect(Decoder *self, PyObject *args, PyObject *kwds)
     Py_RETURN_NONE;
 }
 
-/* Drop every pending request, for a connection being reset */
-static PyObject* Decoder_clear_expected(Decoder *self, PyObject *Py_UNUSED(ignored))
-{
-    Decoder_drop_pending(self);
-    Py_RETURN_NONE;
-}
-
 /*
  * Requests whose responses have not been handed to the caller yet.
  *
@@ -1950,8 +1943,6 @@ static PyMethodDef Decoder_methods[] = {
      PyDoc_STR("recv(sock)\n\nRead what a non-blocking socket has ready, up to the free space, and process it.")},
     {"expect", (PyCFunction)(void (*)(void))Decoder_expect, METH_VARARGS | METH_KEYWORDS,
      PyDoc_STR("expect(context, sink=None, *, block_size=None, max_end=None, part=None, size=None)\n\nRecord a sent request and how its response should be handled.")},
-    {"clear_expected", (PyCFunction)Decoder_clear_expected, METH_NOARGS,
-     PyDoc_STR("clear_expected()\n\nForget every pending request.")},
     {NULL}
 };
 

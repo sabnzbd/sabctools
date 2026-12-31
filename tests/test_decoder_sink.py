@@ -83,13 +83,6 @@ class TestPairing:
         assert response.data is not None
         assert response.bytes_decoded == 384000
 
-    def test_clear_expected_drops_everything(self):
-        decoder = sabctools.Decoder(4096)
-        decoder.expect("one")
-        decoder.expect("two")
-        decoder.clear_expected()
-        assert decoder.expected == 0
-
     def test_sink_must_be_a_filewriter(self):
         """Duck typing is not enough: the write happens from C with the GIL released"""
         decoder = sabctools.Decoder(4096)
@@ -882,12 +875,6 @@ class TestInUse:
         assert writer.in_use is True, "the second request is still pending"
 
         feed(decoder, build_article(b"y" * 1000, begin=1000))
-        assert writer.in_use is False
-
-    def test_clear_expected_releases_it(self, writer):
-        decoder = sabctools.Decoder(4096)
-        decoder.expect("article", writer)
-        decoder.clear_expected()
         assert writer.in_use is False
 
     def test_dropping_the_decoder_releases_it(self, writer):
