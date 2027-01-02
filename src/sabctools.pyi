@@ -540,9 +540,6 @@ class Decoder:
         same file. Unused without `part`.
         """
 
-    def clear_expected(self) -> None:
-        """Forget every pending request, for a connection being reset."""
-
     def recv(self, sock: socket.socket) -> int:
         """Read what the socket has ready into the internal buffer and process it.
 

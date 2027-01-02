@@ -102,29 +102,12 @@
 bool yenc_init(PyObject *);
 PyObject* yenc_encode(PyObject *, PyObject*);
 
-/*
- * A request that has been sent and whose response has not yet been decoded.
- *
- * Held in the Decoder so responses cannot be paired with the wrong request. The
- * alternative, a queue on the Python side kept in step with this one, has a failure
- * mode where a desync writes one article's bytes into another article's file at a
- * plausible-looking offset - silent corruption that only par2 would catch.
- */
-typedef struct {
-	PyObject* context; // opaque to us, handed back as NNTPResponse.context
-	PyObject* sink;    // FileWriter to stream into, or NULL to build a bytearray
-	long long block_size; // split the CRC at multiples of this, 0 for none
-	long long max_end;    // offset a streamed body may not pass, 0 for none
-	long long part;       // the =ybegin part= the article must carry, 0 for any
-	long long size;       // the =ybegin size= that excuses another part, 0 for none
-} PendingRequest;
-
 typedef struct {
     PyObject_HEAD
 
 	PyObject* data;
 	PyObject* context;
-	PyObject* sink;
+	PyObject* sink; // FileWriter to stream into, or NULL to build a bytearray
 	// The error the failed write raised, built but not raised so the response can be
 	// consumed to its end first. NULL when no write failed.
 	PyObject* sink_error;
@@ -137,7 +120,7 @@ typedef struct {
 	PyObject* file_name;
 	long long file_size;
 	Py_ssize_t part;
-	// The part and size given to expect(), 0 for any
+	// The part given to expect(), 0 for any, and the size that excuses another part, 0 for none
 	long long expected_part;
 	long long expected_size;
 	long long part_begin;
@@ -182,9 +165,9 @@ typedef struct {
 typedef struct {
 	PyObject_HEAD
 
-	std::deque<NNTPResponse*> deque; // completed responses
-	std::deque<PendingRequest> pending; // requests sent, responses not yet decoded
-	NNTPResponse* response; // current response being worked on
+	// Oldest first: the finished ones, then the one arriving, then those with nothing received yet
+	std::deque<NNTPResponse*> deque;
+	size_t finished; // how many at the front of deque are complete
 	char* data; // raw input
 	Py_ssize_t size; // size of data
 	Py_ssize_t consumed; // left position

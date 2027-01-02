@@ -83,12 +83,20 @@ class TestPairing:
         assert response.data is not None
         assert response.bytes_decoded == 384000
 
-    def test_clear_expected_drops_everything(self):
-        decoder = sabctools.Decoder(4096)
-        decoder.expect("one")
-        decoder.expect("two")
-        decoder.clear_expected()
-        assert decoder.expected == 0
+    def test_expect_while_an_unrequested_response_arrives(self, writer):
+        """The arriving response keeps no context and no sink, the next one gets both"""
+        unrequested = build_article(b"u" * 1000)
+        decoder = sabctools.Decoder(1 << 20)
+        assert feed(decoder, unrequested[:500]) == []
+        decoder.expect("article", writer)
+        assert decoder.expected == 2
+        assert decoder.pending == (None, "article")
+
+        responses = feed(decoder, unrequested[500:] + build_article(b"r" * 2000))
+        assert [response.context for response in responses] == [None, "article"]
+        assert responses[0].data == b"u" * 1000
+        assert responses[1].data is None
+        assert open(writer.path, "rb").read() == b"r" * 2000
 
     def test_sink_must_be_a_filewriter(self):
         """Duck typing is not enough: the write happens from C with the GIL released"""
@@ -608,6 +616,36 @@ class TestInFlightAccounting:
         assert decoder.expected == 0
         assert decoder.pending == ()
 
+    def test_iterating_while_another_response_arrives(self):
+        """Only finished responses come out, the rest stay pending in order"""
+        first, second, third = (build_article(letter * 1000) for letter in (b"1", b"2", b"3"))
+        decoder = sabctools.Decoder(1 << 20)
+        for context in ("first", "second", "third"):
+            decoder.expect(context)
+
+        received = first + second[:500]
+        buffer = memoryview(decoder)
+        buffer[: len(received)] = received
+        buffer.release()
+        decoder.process(len(received))
+
+        assert decoder
+        assert len(decoder) == 1
+        assert decoder.pending == ("first", "second", "third")
+        assert [response.context for response in decoder] == ["first"]
+
+        assert not decoder
+        assert len(decoder) == 0
+        assert decoder.expected == 2
+        assert decoder.pending == ("second", "third")
+
+        responses = feed(decoder, second[500:] + third)
+        assert [(response.context, bytes(response.data)) for response in responses] == [
+            ("second", b"2" * 1000),
+            ("third", b"3" * 1000),
+        ]
+        assert decoder.pending == ()
+
     def test_the_article_being_received_is_reported_first(self):
         """The caller names the article a connection is fetching from this"""
         data = bytes(read_plain_yenc_file("test_regular.yenc"))
@@ -882,12 +920,6 @@ class TestInUse:
         assert writer.in_use is True, "the second request is still pending"
 
         feed(decoder, build_article(b"y" * 1000, begin=1000))
-        assert writer.in_use is False
-
-    def test_clear_expected_releases_it(self, writer):
-        decoder = sabctools.Decoder(4096)
-        decoder.expect("article", writer)
-        decoder.clear_expected()
         assert writer.in_use is False
 
     def test_dropping_the_decoder_releases_it(self, writer):

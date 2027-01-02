@@ -129,7 +129,6 @@ class TestOutput:
         decoder.expect("dropped", writer)
         response = feed(decoder, build_article(payload))[0]
         del writer, response
-        decoder.clear_expected()
         gc.collect()
 
         deadline = time.monotonic() + 10
